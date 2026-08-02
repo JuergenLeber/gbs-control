@@ -9,8 +9,10 @@ The GBS-Control project from @ramapcsx2 is great but had some issues and long ti
 - Fixed problems with persisting WiFi networks before reboot
 - Added configurable mDNS hostname setting to allow multiple GBS-Control devices on the same network
 - Stabilized video output in general and specifically for csync RGB sources (Schneider/Amstrad CPC 464 and 6128 now work great)
+- Enabled video output for ATARI 1040ST high-res monochrome mode (71.5Hz)
 - Added a version number (displayed in system settings) for automated CI builds
 - Added firmware update via file from web UI
+- Fixed preset saving (sometimes data was corrupted)
 - Cleanup of project files
 
 ## Original README.md
