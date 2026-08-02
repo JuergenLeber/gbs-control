@@ -1030,8 +1030,9 @@ void updateHVSyncEdge()
         if ((syncStatus & 0x02) != 0x02)
             return;
     } else {
-        // HV check, check H + V
-        if ((syncStatus & 0x0a) != 0x0a)
+        // HV check, check H + V (V only when the SP actually flags it for this source)
+        uint8_t needed = rto->vsyncFlagUnreliable ? 0x02 : 0x0a;
+        if ((syncStatus & needed) != needed)
             return;
     }
 
@@ -1071,7 +1072,9 @@ void updateHVSyncEdge()
         if (rto->syncTypeCsync == false) {
             if ((syncStatus & 0x08) != 0x08) // if !vs active
             {
-                Serial.println(F("VS can't detect sync edge"));
+                if (!rto->vsyncFlagUnreliable) { // known to stay low here, don't report it
+                    Serial.println(F("VS can't detect sync edge"));
+                }
             } else {
                 if ((syncStatus & 0x04) == 0x00) {
                     if (printVS != 1) {
@@ -1099,6 +1102,65 @@ void updateHVSyncEdge()
             }
         }
     }
+}
+
+// Does the source carry a usable vertical on the discrete VSync pin?
+//
+// 0_16 bit 3 ("VS active") is the obvious answer but it is not a reliable one. The SP only
+// raises it for field rates near its expectations; an Atari ST in monochrome (501 lines at
+// 71Hz) never sets it at any value of 5_2d / 5_2e / 5_2f / 5_31 / 5_34, yet the SP counts its
+// line total perfectly and the scaler locks to it. So judge by the measured line count
+// instead, and require it to hold still, which CSync sources do not manage here: with the HV
+// input connected they read 0 or wander.
+//
+// Getting this wrong is expensive. 0_16 bit 3 reads 0 while the HV input is gated off, and
+// doPostPresetLoadSteps() gates it off whenever syncTypeCsync is set, so a source misjudged
+// as CSync once stays misjudged - the evidence for the verdict is manufactured by the verdict.
+//
+// Needs the PLL to have H lock already: without it VTOTAL reads 0 and this reports nothing
+// found. That rules out input detection as a call site, hence the retry in runSyncWatcher().
+//
+// Leaves the HV input and sync mode as it found them.
+boolean probeDiscreteVSync()
+{
+    uint8_t extSyncBackup = GBS::SP_EXT_SYNC_SEL::read();
+    uint8_t sogModeBackup = GBS::SP_SOG_MODE::read();
+
+    GBS::SP_EXT_SYNC_SEL::write(0); // connect HV input
+    GBS::SP_SOG_MODE::write(0);
+    delay(260); // SP needs a while before the counters settle
+
+    boolean flaggedByChip = GBS::STATUS_SYNC_PROC_VSACT::read() == 1;
+    boolean found = flaggedByChip;
+    uint16_t lineCount = GBS::STATUS_SYNC_PROC_VTOTAL::read();
+
+    if (!found) {
+        // 200 excludes the free running 0, 1300 the saturated 11 bit ceiling
+        if (lineCount >= 200 && lineCount <= 1300) {
+            found = true;
+            for (uint8_t i = 0; i < 8; i++) {
+                delay(20);
+                uint16_t now = GBS::STATUS_SYNC_PROC_VTOTAL::read();
+                if (now < (lineCount - 2) || now > (lineCount + 2)) {
+                    found = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    GBS::SP_SOG_MODE::write(sogModeBackup);
+    GBS::SP_EXT_SYNC_SEL::write(extSyncBackup);
+
+    // a vertical we could only find by counting lines means every later test of 0_16 bit 3
+    // would call this source unstable and eventually reset it
+    rto->vsyncFlagUnreliable = found && !flaggedByChip;
+
+    SerialM.print(F("discrete VSync probe: vt:"));
+    SerialM.print(lineCount);
+    SerialM.println(found ? F(" found") : F(" none"));
+
+    return found;
 }
 
 void prepareSyncProcessor()
@@ -1479,6 +1541,11 @@ uint8_t detectAndSwitchToActiveInput()
                     vsyncActive = GBS::STATUS_SYNC_PROC_VSACT::read();
                     handleWiFi(0); // wifi stack
                     delay(1);
+                }
+
+                if (!vsyncActive) {
+                    // 0_16 bit 3 stays low for some HV sources regardless of how long we wait
+                    vsyncActive = probeDiscreteVSync();
                 }
 
                 // if VSync is active, it's RGBHV or RGBHV with CSync on HS pin
@@ -4081,11 +4148,7 @@ void applyPresets(uint8_t result)
     if (result == 14) {
         if (GBS::STATUS_SYNC_PROC_HSACT::read() == 1) {
             rto->inputIsYpBpR = 0;
-            if (GBS::STATUS_SYNC_PROC_VSACT::read() == 0) {
-                rto->syncTypeCsync = 1;
-            } else {
-                rto->syncTypeCsync = 0;
-            }
+            rto->syncTypeCsync = probeDiscreteVSync() ? 0 : 1;
         }
     }
 
@@ -4123,11 +4186,7 @@ void applyPresets(uint8_t result)
         if (GBS::STATUS_SYNC_PROC_HSACT::read() == 1) {
             rto->inputIsYpBpR = 0;
             rto->syncWatcherEnabled = 1;
-            if (GBS::STATUS_SYNC_PROC_VSACT::read() == 0) {
-                rto->syncTypeCsync = 1;
-            } else {
-                rto->syncTypeCsync = 0;
-            }
+            rto->syncTypeCsync = probeDiscreteVSync() ? 0 : 1;
         } else {
             GBS::ADC_INPUT_SEL::write(0); // YPbPr
             delay(100);
@@ -6069,6 +6128,39 @@ void runSyncWatcher()
         }
     }
 
+    // A source with separate H/V sync whose vertical the SP refuses to flag (0_16 bit 3 stays
+    // low no matter how the V detect thresholds are set) gets classified as CSync. That gates
+    // the HV input off, leaving the vertical free running: horizontally locked, picture rolling,
+    // mode never resolving. probeDiscreteVSync() can tell the two apart, but only once there is
+    // H lock, so input detection is too early for it. Retry here, where the timing has settled.
+    {
+        static uint16_t noModeWithCsyncCounter = 0;
+
+        if (!genuineSyncLoss && rto->syncTypeCsync && detectedVideoMode == 0 &&
+            rto->videoStandardInput > 0 && rto->videoStandardInput < 14) {
+            // syncwatcher runs every 20ms, so this retries every ~3s for as long as the source
+            // stays in this state. Deliberately not one shot: the early attempts land while the
+            // board is still settling, where the probe can only ever report nothing found.
+            // No pre-check that the horizontal has locked: STATUS_SYNC_PROC_HTOTAL flickers
+            // between the real total and single digit garbage between consecutive reads, so it
+            // cannot carry that judgement. The probe itself reports what it measured, and it
+            // costs little to repeat until the board has settled enough to answer.
+            if (++noModeWithCsyncCounter >= 150) {
+                noModeWithCsyncCounter = 0;
+                if (probeDiscreteVSync()) {
+                    SerialM.println(F("CSync assumed, but source has discrete VSync > RGB/HV"));
+                    rto->syncTypeCsync = false;
+                    rto->videoStandardInput = 15;
+                    applyPresets(rto->videoStandardInput);
+                    delay(300);
+                    return;
+                }
+            }
+        } else {
+            noModeWithCsyncCounter = 0;
+        }
+    }
+
     if (genuineSyncLoss && rto->videoStandardInput != 15) {
         rto->noSyncCounter++;
         rto->continousStableCounter = 0;
@@ -6161,18 +6253,11 @@ void runSyncWatcher()
         if (rto->noSyncCounter % 150 == 0) {
             if (rto->noSyncCounter == 150 || rto->noSyncCounter % 900 == 0) {
                 SerialM.print("\nno signal\n");
-                // check whether discrete VSync is present. if so, need to go to input detect
-                uint8_t extSyncBackup = GBS::SP_EXT_SYNC_SEL::read();
-                GBS::SP_EXT_SYNC_SEL::write(0);
-                delay(240);
                 printInfo();
-                if (GBS::STATUS_SYNC_PROC_VSACT::read() == 1) {
-                    delay(10);
-                    if (GBS::STATUS_SYNC_PROC_VSACT::read() == 1) {
-                        rto->noSyncCounter = 0x07fe;
-                    }
+                // check whether discrete VSync is present. if so, need to go to input detect
+                if (probeDiscreteVSync()) {
+                    rto->noSyncCounter = 0x07fe;
                 }
-                GBS::SP_EXT_SYNC_SEL::write(extSyncBackup);
             }
             GBS::SP_H_COAST::write(0);   // 5_3e 2
             GBS::SP_H_PROTECT::write(0); // 5_3e 4
@@ -6883,7 +6968,13 @@ void runSyncWatcher()
         } else {
             VSHSStatus = GBS::STATUS_16::read();
             // this status usually updates when a source goes off
-            stable = ((VSHSStatus & 0x0a) == 0x0a); // RGBHV > check h+v from 0_16
+            if (rto->vsyncFlagUnreliable) {
+                // this source never raises the VS active bit, so requiring it here would
+                // count every pass as unstable and reset a perfectly locked picture
+                stable = ((VSHSStatus & 0x02) == 0x02);
+            } else {
+                stable = ((VSHSStatus & 0x0a) == 0x0a); // RGBHV > check h+v from 0_16
+            }
             limitNoSync = 300;
         }
 
@@ -8756,6 +8847,48 @@ void loop()
                 snapToIntegralFrameRate();
                 break;
             }
+            case 'B': {
+                // probe the discrete H/V sync input pins, whatever the current sync type is.
+                // 5_20 bit 3 gates those pins off whenever syncTypeCsync is set (doPostPresetLoadSteps),
+                // so 0_16 can't be used as evidence that a source has no VSync until they are connected.
+                uint8_t extSyncBackup = GBS::SP_EXT_SYNC_SEL::read();
+                uint8_t sogModeBackup = GBS::SP_SOG_MODE::read();
+
+                SerialM.print(F("HV probe (5_20_3 was "));
+                SerialM.print(extSyncBackup);
+                SerialM.print(F(", SOG mode was "));
+                SerialM.print(sogModeBackup);
+                SerialM.println(F(")"));
+
+                for (uint8_t sogMode = 0; sogMode <= 1; sogMode++) {
+                    GBS::SP_EXT_SYNC_SEL::write(0); // connect HV input
+                    GBS::SP_SOG_MODE::write(sogMode);
+                    delay(320); // 5_34 SP_V_TIMER_VAL needs a while to report VS active
+
+                    uint8_t stat16 = GBS::STATUS_16::read();
+                    SerialM.print(F("  SOG "));
+                    SerialM.print(sogMode);
+                    SerialM.print(F(": 0_16=0x"));
+                    SerialM.print(stat16, HEX);
+                    SerialM.print(F(" HS:"));
+                    SerialM.print((stat16 & 0x02) ? ((stat16 & 0x01) ? "high" : "low ") : "----");
+                    SerialM.print(F(" VS:"));
+                    SerialM.print((stat16 & 0x08) ? ((stat16 & 0x04) ? "high" : "low ") : "----");
+                    SerialM.print(F(" h:"));
+                    SerialM.print(GBS::HPERIOD_IF::read());
+                    SerialM.print(F(" v:"));
+                    SerialM.print(GBS::VPERIOD_IF::read());
+                    SerialM.print(F(" ht:"));
+                    SerialM.print(GBS::STATUS_SYNC_PROC_HTOTAL::read());
+                    SerialM.print(F(" vt:"));
+                    SerialM.println(GBS::STATUS_SYNC_PROC_VTOTAL::read());
+                }
+
+                GBS::SP_SOG_MODE::write(sogModeBackup);
+                GBS::SP_EXT_SYNC_SEL::write(extSyncBackup);
+                delay(120);
+                SerialM.println(F("HV probe done, restored"));
+            } break;
             case ':':
                 externalClockGenSyncInOutRate();
                 break;

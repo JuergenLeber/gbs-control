@@ -82,6 +82,9 @@ struct runTimeOptions
     bool boardHasPower;
     bool presetIsPalForce60;
     bool syncTypeCsync;
+    // set when the source's vertical is only detectable by counting lines, because the SP
+    // never raises 0_16 bit 3 for it. Anything testing that bit has to make an exception.
+    bool vsyncFlagUnreliable;
     bool isValidForScalingRGBHV;
     bool useHdmiSyncFix;
     bool extClockGenDetected;
