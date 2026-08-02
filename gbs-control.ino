@@ -206,6 +206,13 @@ struct adcOptions *adco = &adcopts;
 
 String slotIndexMap = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~()!*:,";
 
+// Scratch buffer for the slot metadata file, shared by the web handlers that read or rewrite it.
+// At SLOTS_TOTAL entries this is 2304 bytes, far too much to put on the stack of an async web
+// handler on this part. The handlers never overlap - ESPAsyncWebServer dispatches them one at a
+// time from the network stack - and each one either fills it completely or bails out, so a single
+// shared instance is safe.
+static SlotMetaArray slotsObject;
+
 char serialCommand;               // Serial / Web Server commands
 char userCommand;               // Serial / Web Server commands
 String pendingWifiSSID;
@@ -9885,7 +9892,6 @@ void startWebserver()
 
     server.on("/bin/slots.bin", HTTP_GET, [](AsyncWebServerRequest *request) {
         if (ESP.getFreeHeap() > 10000) {
-            SlotMetaArray slotsObject;
             File slotsBinaryFileRead = LittleFS.open(SLOTS_FILE, "r");
 
             if (!slotsBinaryFileRead) {
@@ -9939,13 +9945,19 @@ void startWebserver()
             int params = request->params();
 
             if (params > 0) {
-                SlotMetaArray slotsObject;
                 File slotsBinaryFileRead = LittleFS.open(SLOTS_FILE, "r");
-
+                size_t slotsRead = slotsBinaryFileRead
+                    ? slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject))
+                    : 0;
                 if (slotsBinaryFileRead) {
-                    slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject));
                     slotsBinaryFileRead.close();
-                } else {
+                }
+
+                // A file that is missing, truncated or written by a build with a different
+                // SLOTS_TOTAL leaves part of slotsObject as stack garbage - and the whole struct
+                // is written back below, so that garbage would become the new slot file.
+                // Rebuild from scratch rather than persisting it.
+                if (slotsRead != sizeof(slotsObject)) {
                     File slotsBinaryFileWrite = LittleFS.open(SLOTS_FILE, "w");
 
                     for (int i = 0; i < SLOTS_TOTAL; i++) {
@@ -10003,10 +10015,10 @@ void startWebserver()
     server.on("/slot/remove", HTTP_GET, [](AsyncWebServerRequest *request) {
         bool result = false;
         int params = request->params();
-        const AsyncWebParameter *p = request->getParam(0);
-        char param = p->name().charAt(0);
         if (params > 0)
         {
+            const AsyncWebParameter *p = request->getParam(0); // only valid once params > 0
+            char param = p->name().charAt(0);
             if (param == '0')
             {
                 SerialM.println("Wait...");
@@ -10018,10 +10030,23 @@ void startWebserver()
                 Ascii8 nextSlot;
                 auto currentSlot = slotIndexMap.indexOf(slot);
 
-                SlotMetaArray slotsObject;
                 File slotsBinaryFileRead = LittleFS.open(SLOTS_FILE, "r");
-                slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject));
-                slotsBinaryFileRead.close();
+                size_t slotsRead = slotsBinaryFileRead
+                    ? slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject))
+                    : 0;
+                if (slotsBinaryFileRead) {
+                    slotsBinaryFileRead.close();
+                }
+
+                // currentSlot is -1 whenever presetSlot holds anything that is not a slot
+                // character, and a missing or short file leaves slotsObject as stack garbage,
+                // which the write at the end of this handler would persist as the new slot file.
+                if (currentSlot < 0 || slotsRead != sizeof(slotsObject)) {
+                    SerialM.println(F("slot remove: slot data unreadable, aborting"));
+                    request->send(200, "application/json", "false");
+                    return;
+                }
+
                 String slotName = slotsObject.slot[currentSlot].name;
 
                 // remove preset files
@@ -10037,7 +10062,9 @@ void startWebserver()
 
                 uint8_t loopCount = 0;
                 uint8_t flag = 1;
-                while (flag != 0)
+                // shifting the remaining slots down reads one entry ahead, so it has to stop
+                // before that read leaves the array - slot[] holds SLOTS_TOTAL entries
+                while (flag != 0 && (currentSlot + loopCount + 1) < SLOTS_TOTAL)
                 {
                     slot = slotIndexMap[currentSlot + loopCount];
                     nextSlot = slotIndexMap[currentSlot + loopCount + 1];
@@ -10191,12 +10218,14 @@ void startWebserver()
     });
 
     server.on("/gbs/restore-filters", HTTP_GET, [](AsyncWebServerRequest *request) {
-        SlotMetaArray slotsObject;
         File slotsBinaryFileRead = LittleFS.open(SLOTS_FILE, "r");
         bool result = false;
         if (slotsBinaryFileRead) {
-            slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject));
+            size_t slotsRead = slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject));
             slotsBinaryFileRead.close();
+            if (slotsRead != sizeof(slotsObject)) {
+                goto fail; // short file, the rest of slotsObject is stack garbage
+            }
             auto currentSlot = slotIndexMap.indexOf(uopt->presetSlot);
             if (currentSlot == -1) {
                 goto fail;
@@ -10383,13 +10412,26 @@ const uint8_t *loadPresetFromSPIFFS(byte forVideoMode)
         f.close();
     }
 
+    // savePresetToSPIFFS() writes exactly sizeof(preset) values, each as "N,\r\n", so splitting
+    // on ',' also yields a trailing "\r\n" token after the final comma - one more than there is
+    // room for. Bounding this matters beyond that off by one: a file written by another firmware
+    // revision, or a damaged one, would otherwise run off the end of this static and into
+    // whatever the linker placed after it.
     char *tmp;
     uint16_t i = 0;
     tmp = strtok(&s[0], ",");
-    while (tmp) {
+    while (tmp && i < sizeof(preset)) {
         preset[i++] = (uint8_t)atoi(tmp);
         tmp = strtok(NULL, ",");
         yield(); // wifi stack
+    }
+
+    if (i != sizeof(preset)) {
+        SerialM.print(F("warning: preset file holds "));
+        SerialM.print(i);
+        SerialM.print(F(" of "));
+        SerialM.print(sizeof(preset));
+        SerialM.println(F(" values, may be damaged"));
     }
 
     return preset;
@@ -10420,24 +10462,40 @@ void savePresetToSPIFFS()
     SerialM.print(F("saving to preset slot "));
     SerialM.println(String((char)slot));
 
-    if (rto->videoStandardInput == 1) {
+    // Scaling RGB/HV shuffles videoStandardInput between 3, 14 and 15 while the sync watcher
+    // works: writeProgramArrayNew() leaves it at 3, the scaling block restores 14, and loading
+    // routes through 15. So it cannot name the file on its own. applyPresets() always asks the
+    // load side for mode 14 in this configuration, so the save has to agree - otherwise it writes
+    // preset_ntsc_480p, or (at 15) matches no branch at all and saves nothing, while reporting
+    // success. The load then finds no file and silently falls back to ntsc_240p.
+    uint8_t forVideoMode = rto->videoStandardInput;
+    if (GBS::GBS_OPTION_SCALING_RGBHV::read() == 1 || rto->isValidForScalingRGBHV) {
+        forVideoMode = 14;
+    }
+
+    if (forVideoMode == 1) {
         f = LittleFS.open("/preset_ntsc." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 2) {
+    } else if (forVideoMode == 2) {
         f = LittleFS.open("/preset_pal." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 3) {
+    } else if (forVideoMode == 3) {
         f = LittleFS.open("/preset_ntsc_480p." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 4) {
+    } else if (forVideoMode == 4) {
         f = LittleFS.open("/preset_pal_576p." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 5) {
+    } else if (forVideoMode == 5) {
         f = LittleFS.open("/preset_ntsc_720p." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 6) {
+    } else if (forVideoMode == 6) {
         f = LittleFS.open("/preset_ntsc_1080p." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 8) {
+    } else if (forVideoMode == 8) {
         f = LittleFS.open("/preset_medium_res." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 14) {
+    } else if (forVideoMode == 14) {
         f = LittleFS.open("/preset_vga_upscale." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 0) {
+    } else if (forVideoMode == 0) {
         f = LittleFS.open("/preset_unknown." + String((char)slot), "w");
+    } else {
+        // 7, 9, 13 and 15 have no preset file of their own
+        SerialM.print(F("no preset file defined for video mode "));
+        SerialM.println(forVideoMode);
+        return;
     }
 
     if (!f) {
