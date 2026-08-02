@@ -5936,6 +5936,8 @@ void runSyncWatcher()
     static unsigned long lastLineCountMeasure = millis();
     // counts consecutive "no signal" probes that find the source completely inactive
     static uint8_t sourceGoneProbeCount = 0;
+    // one shot guard for the fallback preset used on sources the MD unit cannot classify
+    static boolean fallbackPresetTried = false;
 
     uint16_t thisStableLineCount = 0;
     uint8_t detectedVideoMode = getVideoMode();
@@ -6161,6 +6163,10 @@ void runSyncWatcher()
         }
     }
 
+    if (!genuineSyncLoss) {
+        fallbackPresetTried = false; // re-arm for the next time a source turns up unclassifiable
+    }
+
     if (genuineSyncLoss && rto->videoStandardInput != 15) {
         rto->noSyncCounter++;
         rto->continousStableCounter = 0;
@@ -6240,6 +6246,22 @@ void runSyncWatcher()
 
         if (rto->noSyncCounter == 38) {
             nudgeMD();
+        }
+
+        // HSync is solidly present but no video mode was ever recognised. Nothing has applied a
+        // preset, so the PLL never locks, and that is a dead end in both directions: the format
+        // change branch needs a detected mode before it will run, and probeDiscreteVSync() needs
+        // H lock before it can answer. Left alone the source stays here indefinitely.
+        // Load the fallback preset once to establish lock and let the normal machinery continue.
+        // Reached by anything the MD unit has no profile for, e.g. Atari ST high res at 35.7kHz.
+        if (rto->noSyncCounter >= 300 && !fallbackPresetTried && rto->videoStandardInput == 0 &&
+            GBS::STATUS_SYNC_PROC_HSACT::read() == 1) {
+            fallbackPresetTried = true;
+            SerialM.println(F("\nHSync present but no mode found, applying fallback preset"));
+            rto->noSyncCounter = 0;
+            applyPresets(0); // overrides to 480p60 and re-checks the sync type
+            delay(300);
+            return;
         }
 
         if (rto->syncTypeCsync) {
@@ -7149,6 +7171,7 @@ void runSyncWatcher()
         // restore initial conditions and move to input detect
         GBS::DAC_RGBS_PWDNZ::write(0); // 0 = disable DAC
         rto->noSyncCounter = 0;
+        fallbackPresetTried = false; // full teardown, so the fallback is worth a fresh attempt
         SerialM.println();
         goLowPowerWithInputDetection(); // does not further nest, so it can be called here // sets reset parameters
     }
