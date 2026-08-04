@@ -1127,8 +1127,11 @@ void updateHVSyncEdge()
 // Needs the PLL to have H lock already: without it VTOTAL reads 0 and this reports nothing
 // found. That rules out input detection as a call site, hence the retry in runSyncWatcher().
 //
+// Reports the line count it measured through measuredLines (may be NULL), which is the only line
+// count that is known to come from the source rather than from a free running sync processor.
+//
 // Leaves the HV input and sync mode as it found them.
-boolean probeDiscreteVSync()
+boolean probeDiscreteVSync(uint16_t *measuredLines)
 {
     uint8_t extSyncBackup = GBS::SP_EXT_SYNC_SEL::read();
     uint8_t sogModeBackup = GBS::SP_SOG_MODE::read();
@@ -1158,6 +1161,10 @@ boolean probeDiscreteVSync()
 
     GBS::SP_SOG_MODE::write(sogModeBackup);
     GBS::SP_EXT_SYNC_SEL::write(extSyncBackup);
+
+    if (measuredLines != NULL) {
+        *measuredLines = lineCount;
+    }
 
     // a vertical we could only find by counting lines means every later test of 0_16 bit 3
     // would call this source unstable and eventually reset it
@@ -1552,7 +1559,7 @@ uint8_t detectAndSwitchToActiveInput()
 
                 if (!vsyncActive) {
                     // 0_16 bit 3 stays low for some HV sources regardless of how long we wait
-                    vsyncActive = probeDiscreteVSync();
+                    vsyncActive = probeDiscreteVSync(NULL);
                 }
 
                 // if VSync is active, it's RGBHV or RGBHV with CSync on HS pin
@@ -4155,7 +4162,7 @@ void applyPresets(uint8_t result)
     if (result == 14) {
         if (GBS::STATUS_SYNC_PROC_HSACT::read() == 1) {
             rto->inputIsYpBpR = 0;
-            rto->syncTypeCsync = probeDiscreteVSync() ? 0 : 1;
+            rto->syncTypeCsync = probeDiscreteVSync(NULL) ? 0 : 1;
         }
     }
 
@@ -4193,7 +4200,7 @@ void applyPresets(uint8_t result)
         if (GBS::STATUS_SYNC_PROC_HSACT::read() == 1) {
             rto->inputIsYpBpR = 0;
             rto->syncWatcherEnabled = 1;
-            rto->syncTypeCsync = probeDiscreteVSync() ? 0 : 1;
+            rto->syncTypeCsync = probeDiscreteVSync(NULL) ? 0 : 1;
         } else {
             GBS::ADC_INPUT_SEL::write(0); // YPbPr
             delay(100);
@@ -6156,7 +6163,7 @@ void runSyncWatcher()
             // costs little to repeat until the board has settled enough to answer.
             if (++noModeWithCsyncCounter >= 150) {
                 noModeWithCsyncCounter = 0;
-                if (probeDiscreteVSync()) {
+                if (probeDiscreteVSync(NULL)) {
                     SerialM.println(F("CSync assumed, but source has discrete VSync > RGB/HV"));
                     rto->syncTypeCsync = false;
                     rto->videoStandardInput = 15;
@@ -6284,7 +6291,7 @@ void runSyncWatcher()
                 SerialM.print("\nno signal\n");
                 printInfo();
                 // check whether discrete VSync is present. if so, need to go to input detect
-                if (probeDiscreteVSync()) {
+                if (probeDiscreteVSync(NULL)) {
                     rto->noSyncCounter = 0x07fe;
                 }
             }
@@ -6826,17 +6833,20 @@ void runSyncWatcher()
             }
             // if currently in scaling RGB/HV, check for "SD" < > "EDTV" style source changes
             else if ((sourceLines <= 535 && sourceLines != 0) && rto->videoStandardInput == 14) {
-                // todo: custom presets?
-                if (sourceLines < 280 && activePresetLineCount > 280) {
-                    rto->videoStandardInput = 1;
-                } else if (sourceLines < 380 && activePresetLineCount > 380) {
-                    rto->videoStandardInput = 2;
-                } else if (sourceLines > 380 && activePresetLineCount < 380) {
-                    rto->videoStandardInput = 3;
-                    needPostAdjust = 1;
-                }
+                // Sort both the source and the preset that is loaded into the same three bands and
+                // act when they stop agreeing. Comparing the two against thresholds pairwise, as
+                // this did, leaves a hole: a PAL-like source with an NTSC-like preset in place
+                // (312 lines against 262) matches none of the cases, so nothing switches back. That
+                // is the transition an Atari makes on reset - it comes up at 60Hz and switches
+                // itself to 50Hz a moment later, and the 60Hz preset stayed behind, leaving the
+                // frame time lock chasing an output rate it can never reach.
+                uint8_t sourceBand = (sourceLines < 280) ? 1 : ((sourceLines < 380) ? 2 : 3);
+                // 0 = no preset measured yet, which counts as disagreeing with anything
+                uint8_t activeBand = (activePresetLineCount == 0)
+                    ? 0
+                    : ((activePresetLineCount < 280) ? 1 : ((activePresetLineCount < 380) ? 2 : 3));
 
-                if (rto->videoStandardInput != 14) {
+                if (sourceBand != activeBand) {
                     // check thoroughly first
                     uint16_t firstDetectedSourceLines = sourceLines;
                     boolean moveOn = 1;
@@ -6850,94 +6860,50 @@ void runSyncWatcher()
                     }
 
                     if (moveOn) {
-                        // need to change presets
-                        if (rto->videoStandardInput <= 2) {
-                            SerialM.println(F(" RGB/HV upscale mode base 15kHz"));
-                        } else {
-                            SerialM.println(F(" RGB/HV upscale mode base 31kHz"));
+                        // A steady line count is not the same as a line count that comes from the
+                        // source. With the discrete H/V input gated off - which is what a disturbed
+                        // source can leave behind, since a CSync verdict gates it and the verdict
+                        // survives the disturbance - the sync processor free runs its vertical, and
+                        // that shows up right here as a rock steady "format change" to something
+                        // PAL-like that the source never sent.
+                        // So ask the H/V pins directly before believing it. If they disagree, the
+                        // sync configuration changed, not the source, and it has to be rebuilt from
+                        // bypass rather than followed.
+                        uint16_t probedLines = 0;
+                        boolean probeFoundVSync = probeDiscreteVSync(&probedLines);
+                        int lineDelta = (int)probedLines - (int)sourceLines;
+                        if (lineDelta < 0) {
+                            lineDelta = -lineDelta;
                         }
 
-                        if (uopt->presetPreference == 10) {
-                            uopt->presetPreference = Output960P; // fix presetPreference which can be "bypass"
+                        SerialM.print(F("RGB/HV format change, vt:"));
+                        SerialM.print(sourceLines);
+                        SerialM.print(F(" was:"));
+                        SerialM.println(activePresetLineCount);
+
+                        if (probeFoundVSync && lineDelta > 8) {
+                            SerialM.print(F("vertical disagrees, discrete vt:"));
+                            SerialM.println(probedLines);
+                            rto->isValidForScalingRGBHV = false;
+                            rto->videoStandardInput = 15;
+                            applyPresets(15); // re-probes the sync type on the way
+                            delay(300);
+                            return;
                         }
 
-                        activePresetLineCount = sourceLines;
-                        applyPresets(rto->videoStandardInput);
-
-                        GBS::GBS_OPTION_SCALING_RGBHV::write(1);
-                        GBS::IF_INI_ST::write(16);   // fixes pal(at least) interlace
-                        GBS::SP_SOG_P_ATO::write(1); // 5_20 1 auto SOG polarity
-
-                        // adjust vposition
-                        GBS::SP_SDCS_VSST_REG_L::write(2); // 5_3f
-                        GBS::SP_SDCS_VSSP_REG_L::write(0); // 5_40
-
-                        rto->coastPositionIsSet = rto->clampPositionIsSet = 0;
-                        rto->videoStandardInput = 14;
-
-                        if (GBS::PLLAD_ICP::read() >= 6) {
-                            GBS::PLLAD_ICP::write(5); // reduce charge pump current for more general use
-                            latchPLLAD();
-                        }
-
-                        updateSpDynamic(1);
-                        if (rto->syncTypeCsync == false) {
-                            GBS::SP_SOG_MODE::write(0);
-                            GBS::SP_CLAMP_MANUAL::write(1);
-                            GBS::SP_NO_COAST_REG::write(1);
-                        } else {
-                            GBS::SP_SOG_MODE::write(1);
-                            GBS::SP_H_CST_ST::write(0x10); // 5_4d  // set some default values
-                            GBS::SP_H_CST_SP::write(0x80); // will be updated later
-                            GBS::SP_H_PROTECT::write(1);   // some modes require this (or invert SOG)
-                        }
-                        delay(300);
-
-                        if (rto->extClockGenDetected) {
-                            // switch to ext clock
-                            if (!rto->outModeHdBypass) {
-                                if (GBS::PLL648_CONTROL_01::read() != 0x35 && GBS::PLL648_CONTROL_01::read() != 0x75) {
-                                    // first store original in an option byte in 1_2D
-                                    GBS::GBS_PRESET_DISPLAY_CLOCK::write(GBS::PLL648_CONTROL_01::read());
-                                    // enable and switch input
-                                    Si.enable(0);
-                                    delayMicroseconds(800);
-                                    GBS::PLL648_CONTROL_01::write(0x75);
-                                }
-                            }
-                            // sync clocks now
-                            externalClockGenSyncInOutRate();
-                        }
-
-                        // note: this is all duplicated above. unify!
-                        if (needPostAdjust) {
-                            // base preset was "3" / no line doubling
-                            // info: actually the position needs to be adjusted based on hor. freq or "h:" value (todo!)
-                            GBS::IF_HB_ST2::write(0x08);  // patches
-                            GBS::IF_HB_SP2::write(0x68);  // image
-                            GBS::IF_HBIN_SP::write(0x50); // position
-                            if (rto->presetID == 0x05) {
-                                GBS::IF_HB_ST2::write(0x480);
-                                GBS::IF_HB_SP2::write(0x8E);
-                            }
-
-                            float sfr = getSourceFieldRate(0);
-                            if (sfr >= 69.0) {
-                                SerialM.println("source >= 70Hz");
-                                // increase vscale; vscale -= 57 seems to hit magic factor often
-                                // 512 + 57 = 569 + 57 = 626 + 57 = 683
-                                GBS::VDS_VSCALE::write(GBS::VDS_VSCALE::read() - 57);
-
-                            } else {
-                                // 50/60Hz, presumably
-                                // adjust vposition
-                                GBS::IF_VB_SP::write(8);
-                                GBS::IF_VB_ST::write(6);
-                            }
-                        }
-                    } else {
-                        // was unstable, undo videoStandardInput change
-                        rto->videoStandardInput = 14;
+                        // Hand the change to the classification branch above rather than swapping
+                        // the preset in place here. Reloading a preset is only part of the job: the
+                        // classification prepares the ADC and the PLLs first (5_00, 0_40 2 and
+                        // 0_43 5, the last two being what clocks the input formatter, then waits
+                        // out the settling time) and applies anything only after that. A preset
+                        // loaded onto a front end still set up for the format that just went away
+                        // leaves the capture side without a working clock, which is what puts those
+                        // fading patterns on screen - a decaying frame buffer instead of a picture.
+                        // Going through mode 15 also re-measures the field rate, so a 50Hz source
+                        // gets the 50Hz base preset instead of the 60Hz one this path assumed.
+                        // It is the same handover the web UI performs when a preset is picked.
+                        rto->videoStandardInput = 15;
+                        return;
                     }
                 }
             }
@@ -7007,10 +6973,17 @@ void runSyncWatcher()
             limitNoSync = 300;
         }
 
+        // set while the source is away, acted on once it is back and holding still again
+        static boolean rgbhvSourceWasInterrupted = false;
+
         if (!stable) {
             LEDOFF;
             RGBHVNoSyncCounter++;
             rto->continousStableCounter = 0;
+            if (RGBHVNoSyncCounter >= 20) {
+                // longer than a stray glitch: the source really went away for a moment
+                rgbhvSourceWasInterrupted = true;
+            }
             if (RGBHVNoSyncCounter % 20 == 0) {
                 SerialM.print("`");
             }
@@ -7035,6 +7008,155 @@ void runSyncWatcher()
             //Serial.println("RGBHV limit no sync");
         }
 
+        // remembers what the source measured once the upscale mode had settled on it
+        static uint16_t settledLineCount = 0;
+        // a reading already re-detected once, kept so a source that keeps producing it can't loop
+        static uint16_t rejectedLineCount = 0;
+
+        if (rto->videoStandardInput != 14) {
+            // mode 15 gets fully re-measured by the upscale branch above anyway
+            rgbhvSourceWasInterrupted = false;
+            settledLineCount = 0;
+        }
+
+        // The stability check above watches the horizontal only for sources whose VS active flag the
+        // SP never raises, so a disturbance that breaks just the vertical - a source restarting its
+        // frame counter, which is exactly what a reset button does - passes unnoticed, and the frame
+        // sync stays locked to a vertical that no longer exists. The measured line count is the one
+        // reading that always follows the source, so watch that instead. Calibrated from the source
+        // itself rather than from the classification measurement, so a line count that simply reads
+        // differently in mode 14 than it did in mode 15 cannot start a loop, and the deviation has to
+        // persist: a source jittering around its own value keeps resetting the count.
+        if (rto->videoStandardInput == 14 && stable) {
+            static uint8_t lineCountOffCounter = 0;
+            uint16_t lines = GBS::STATUS_SYNC_PROC_VTOTAL::read();
+
+            if (rto->continousStableCounter < 50) {
+                // not settled (or a preset was just applied): the old reference no longer describes
+                // what is being measured, take a fresh one once it holds still again
+                settledLineCount = 0;
+                lineCountOffCounter = 0;
+            } else if (settledLineCount == 0) {
+                if (lines >= 100) {
+                    // Check once per preset, now that it has settled, that this vertical is the
+                    // source's and not the sync processor's own free running one. A free run reads
+                    // just as steadily as a real source, so nothing above can tell them apart, and
+                    // the preset that got built on it stays in place looking broken - the picture
+                    // repeating, sampled at a dot clock for a line rate the source doesn't send.
+                    // Only meaningful for sources believed to have discrete H/V; for CSync the
+                    // probe has nothing authoritative to say. Rate limited because a source that
+                    // keeps unsettling would otherwise arrive here over and over, and the probe
+                    // costs half a second of reconfigured sync processor each time.
+                    static unsigned long lastVerticalVerify = 0;
+                    boolean worthVerifying = !rto->syncTypeCsync && lines != rejectedLineCount &&
+                        (millis() - lastVerticalVerify) > 10000;
+
+                    if (worthVerifying) {
+                        uint16_t probedLines = 0;
+                        lastVerticalVerify = millis();
+
+                        int lineDelta = 0;
+                        if (probeDiscreteVSync(&probedLines)) {
+                            lineDelta = (int)probedLines - (int)lines;
+                            if (lineDelta < 0) {
+                                lineDelta = -lineDelta;
+                            }
+                        }
+
+                        if (lineDelta > 8) {
+                            // once per distinct reading: if re-detecting lands on the same value
+                            // again, it is the best this source is going to give, so let it stand
+                            rejectedLineCount = lines;
+                            SerialM.print(F("\nRGB/HV locked to a vertical the source doesn't send, vt:"));
+                            SerialM.print(lines);
+                            SerialM.print(F(" discrete vt:"));
+                            SerialM.print(probedLines);
+                            SerialM.println(F(" > re-detecting"));
+                            settledLineCount = 0;
+                            rgbhvSourceWasInterrupted = false;
+                            rto->videoStandardInput = 15;
+                            rto->isValidForScalingRGBHV = false;
+                            applyPresets(15);
+                            delay(300);
+                            return;
+                        }
+                    }
+                    settledLineCount = lines;
+                }
+                lineCountOffCounter = 0;
+            } else if (lines < (settledLineCount - 8) || lines > (settledLineCount + 8)) {
+                if (++lineCountOffCounter >= 25) { // ~0.5s
+                    lineCountOffCounter = 0;
+                    settledLineCount = 0;
+                    rgbhvSourceWasInterrupted = true;
+                }
+            } else {
+                lineCountOffCounter = 0;
+            }
+        }
+
+        // The upscale mode is built entirely out of measurements taken when it was entered: base
+        // preset, scale factors, sync type and the whole SP setup describe the source as it looked
+        // then. After an interruption (someone hitting reset on the source, a machine changing
+        // resolution while restarting) those measurements no longer have to hold, and resuming with
+        // them is what leaves a black screen, a wrongly coloured picture, or an output timing the
+        // display refuses. The sync loss machinery further up cannot repair that either: it is built
+        // around CSync sources and only ever restores parts of the setup.
+        // So do what re-selecting a preset in the web UI does: drop back to plain bypass and let the
+        // upscale branch classify the source again from scratch. applyPresets(15) re-probes the sync
+        // type on the way, which also undoes a CSync verdict picked up during the disturbance.
+        // Waiting for the source to come back stable is only safe while the preset still fits it.
+        // Once it doesn't - the source changed format, or the sync setup got scrambled - the preset
+        // is itself what keeps the source from ever reading stable, and the wait would never end:
+        // the teardown at limitNoSync is 6 seconds of no picture away and restarts from input
+        // detection. Plain bypass locks to whatever timing arrives, so go there instead and let the
+        // upscale branch classify the source from there.
+        // The HSACT condition keeps a source that was simply switched off out of this: that one has
+        // nothing to re-detect and is handled by the teardown further down, which blanks the output
+        // rather than leaving the last frame on screen.
+        if (rto->videoStandardInput == 14 &&
+            ((RGBHVNoSyncCounter >= 40 && GBS::STATUS_SYNC_PROC_HSACT::read() == 1) ||
+             (rgbhvSourceWasInterrupted && rto->continousStableCounter >= 20))) {
+            rgbhvSourceWasInterrupted = false;
+            settledLineCount = 0;
+            rejectedLineCount = 0; // the source really went away, so judge it fresh when it returns
+            RGBHVNoSyncCounter = 0;
+            SerialM.println(F("\nRGB/HV source interrupted, re-detecting"));
+            rto->videoStandardInput = 15;
+            rto->isValidForScalingRGBHV = false;
+            applyPresets(15);
+            delay(300);
+            return;
+        }
+
+        // The CSync verdict is self confirming: syncTypeCsync gates the discrete H/V input off, and
+        // with it gated off nothing can ever show that the source has a vertical of its own. A source
+        // misjudged during a disturbance therefore stays misjudged - horizontally locked at best,
+        // vertical free running, and no way out but applying a preset by hand. probeDiscreteVSync()
+        // looks past the gate, so retry it while the vertical measurement stays empty. This mirrors
+        // the retry that modes 1..13 get further up, which deliberately excludes RGB/HV.
+        {
+            static uint16_t rgbhvNoVerticalCounter = 0;
+
+            if (rto->syncTypeCsync && GBS::STATUS_SYNC_PROC_HSACT::read() == 1 &&
+                GBS::STATUS_SYNC_PROC_VTOTAL::read() == 0) {
+                if (++rgbhvNoVerticalCounter >= 150) { // syncwatcher runs every 20ms, so ~3s
+                    rgbhvNoVerticalCounter = 0;
+                    if (probeDiscreteVSync(NULL)) {
+                        SerialM.println(F("CSync assumed, but source has discrete VSync > RGB/HV"));
+                        rto->syncTypeCsync = false;
+                        rto->videoStandardInput = 15;
+                        rto->isValidForScalingRGBHV = false;
+                        applyPresets(15);
+                        delay(300);
+                        return;
+                    }
+                }
+            } else {
+                rgbhvNoVerticalCounter = 0;
+            }
+        }
+
         static unsigned long lastTimeSogAndPllRateCheck = millis();
         if ((millis() - lastTimeSogAndPllRateCheck) > 900) {
             if (rto->videoStandardInput == 15) {
@@ -7050,10 +7172,20 @@ void runSyncWatcher()
                     runsWithSogBadStatus++;
                     //SerialM.print("test: "); SerialM.println(runsWithSogBadStatus);
                     if (runsWithSogBadStatus >= 4) {
-                        SerialM.println(F("RGB/HV < > SOG"));
-                        rto->syncTypeCsync = true;
-                        rto->HPLLState = runsWithSogBadStatus = RGBHVNoSyncCounter = 0;
-                        rto->noSyncCounter = 0x07fe; // will cause a return
+                        // Check before switching. The SOG bad flag stays up for as long as a source
+                        // is disturbed, and a machine being reset holds it up well past four passes
+                        // without having changed its sync type at all. The switch is a one way door:
+                        // syncTypeCsync gates the discrete H/V input off, so afterwards nothing can
+                        // show that the source still has a vertical of its own.
+                        if (probeDiscreteVSync(NULL)) {
+                            // still RGB/HV, it was only disturbed
+                            runsWithSogBadStatus = 0;
+                        } else {
+                            SerialM.println(F("RGB/HV < > SOG"));
+                            rto->syncTypeCsync = true;
+                            rto->HPLLState = runsWithSogBadStatus = RGBHVNoSyncCounter = 0;
+                            rto->noSyncCounter = 0x07fe; // will cause a return
+                        }
                     }
                 } else {
                     runsWithSogBadStatus = 0;
