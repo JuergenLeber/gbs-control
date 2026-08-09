@@ -6370,6 +6370,11 @@ void runSyncWatcher()
             GBS::SP_H_CST_SP::write(0x100); // instead of disabling 5_3e 5 coast
             GBS::SP_CS_CLP_ST::write(32);   // neutral clamp values
             GBS::SP_CS_CLP_SP::write(48);   //
+            // ... which the flag has to follow. Left set, it claims the clamp is positioned while
+            // the registers say otherwise, and the retry in loop() only runs while it is clear -
+            // so a returning source gets its picture back (at continousStableCounter 2) with this
+            // neutral window still in place, and keeps it until the refresh at 45.
+            rto->clampPositionIsSet = false;
             updateSpDynamic(1);
             nudgeMD(); // can fix MD not noticing a line count update
             delay(80);
