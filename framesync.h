@@ -335,6 +335,14 @@ public:
         return syncLockReady;
     }
 
+    // Whether runFrequency() has the output clock / input fps ratio it needs. Cleared by
+    // clearFrequency() and cleanup(), established by initFrequency(), so it is false between a
+    // preset load and the externalClockGenSyncInOutRate() that follows it.
+    static bool frequencyReady(void)
+    {
+        return maybeFreqExt_per_videoFps >= 0;
+    }
+
     static int16_t getSyncLastCorrection()
     {
         return syncLastCorrection;

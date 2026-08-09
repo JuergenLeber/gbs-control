@@ -101,6 +101,8 @@ Pinger pinger; // pinger global object to aid debugging WiFi issues
 typedef TV5725<GBS_ADDR> GBS;
 
 static unsigned long lastVsyncLock = millis();
+// rate limits re-establishing the external clock gen's output clock / input fps ratio
+static unsigned long lastExtClockRatioRetry = 0;
 
 // Si5351mcu library by Pavel Milanes
 // https://github.com/pavelmc/Si5351mcu
@@ -9209,9 +9211,23 @@ void loop()
             }
             //unsigned long startTime = millis();
             fsDebugPrintf("running frame sync, clock gen enabled = %d\n", rto->extClockGenDetected);
-            bool success = rto->extClockGenDetected
-                ? FrameSync::runFrequency()
-                : FrameSync::runVsync(uopt->frameTimeLockMethod);
+            bool success = true;
+            if (rto->extClockGenDetected) {
+                if (FrameSync::frequencyReady()) {
+                    success = FrameSync::runFrequency();
+                } else if ((millis() - lastExtClockRatioRetry) > 5000) {
+                    // A preset load clears the ratio (externalClockGenResetClock) and the
+                    // applyPresetDoneStage path below is the only thing that puts it back, in a
+                    // single attempt. That attempt gives up without retrying whenever the source
+                    // field rate cannot be measured at that moment - a glitching source is enough -
+                    // and from then on every pass through here would report an uninitialized clock
+                    // while the frame time lock stays dead. Ask for the ratio again instead.
+                    lastExtClockRatioRetry = millis();
+                    externalClockGenSyncInOutRate();
+                }
+            } else {
+                success = FrameSync::runVsync(uopt->frameTimeLockMethod);
+            }
             if (!success) {
                 if (rto->syncLockFailIgnore-- == 0) {
                     FrameSync::reset(uopt->frameTimeLockMethod); // in case run() failed because we lost sync signal
