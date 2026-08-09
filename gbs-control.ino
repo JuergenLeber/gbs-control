@@ -206,12 +206,25 @@ struct adcOptions *adco = &adcopts;
 
 String slotIndexMap = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~()!*:,";
 
-// Scratch buffer for the slot metadata file, shared by the web handlers that read or rewrite it.
-// At SLOTS_TOTAL entries this is 2304 bytes, far too much to put on the stack of an async web
-// handler on this part. The handlers never overlap - ESPAsyncWebServer dispatches them one at a
-// time from the network stack - and each one either fills it completely or bails out, so a single
-// shared instance is safe.
-static SlotMetaArray slotsObject;
+// Scratch buffer for the slot metadata file, used by the web handlers that read or rewrite it.
+// At SLOTS_TOTAL entries this is 2304 bytes: far too much for the stack of an async web handler on
+// this part, and too much to hold onto permanently either - the websocket log stands down when
+// free heap runs low, and 2.3k is the whole margin on a board that idles near that line. So it
+// lives only for as long as a handler is working with it. The handlers never overlap:
+// ESPAsyncWebServer dispatches them one at a time from the network stack.
+static SlotMetaArray *slotsObject = nullptr;
+
+// Holds the slot scratch buffer for the enclosing scope. Declare one at the top of a handler and
+// check ok() before touching slotsObject; the buffer is released however the handler returns.
+struct SlotsScratch {
+    SlotsScratch() { slotsObject = new SlotMetaArray(); }
+    ~SlotsScratch()
+    {
+        delete slotsObject;
+        slotsObject = nullptr;
+    }
+    bool ok() const { return slotsObject != nullptr; }
+};
 
 char serialCommand;               // Serial / Web Server commands
 char userCommand;               // Serial / Web Server commands
@@ -10065,22 +10078,27 @@ void startWebserver()
 
     server.on("/bin/slots.bin", HTTP_GET, [](AsyncWebServerRequest *request) {
         if (ESP.getFreeHeap() > 10000) {
+            SlotsScratch scratch;
+            if (!scratch.ok()) {
+                request->send(200, "application/json", "false");
+                return;
+            }
             File slotsBinaryFileRead = LittleFS.open(SLOTS_FILE, "r");
 
             if (!slotsBinaryFileRead) {
                 File slotsBinaryFileWrite = LittleFS.open(SLOTS_FILE, "w");
                 for (int i = 0; i < SLOTS_TOTAL; i++) {
-                    slotsObject.slot[i].slot = i;
-                    slotsObject.slot[i].presetID = 0;
-                    slotsObject.slot[i].scanlines = 0;
-                    slotsObject.slot[i].scanlinesStrength = 0;
-                    slotsObject.slot[i].wantVdsLineFilter = false;
-                    slotsObject.slot[i].wantStepResponse = true;
-                    slotsObject.slot[i].wantPeaking = true;
+                    slotsObject->slot[i].slot = i;
+                    slotsObject->slot[i].presetID = 0;
+                    slotsObject->slot[i].scanlines = 0;
+                    slotsObject->slot[i].scanlinesStrength = 0;
+                    slotsObject->slot[i].wantVdsLineFilter = false;
+                    slotsObject->slot[i].wantStepResponse = true;
+                    slotsObject->slot[i].wantPeaking = true;
                     char emptySlotName[25] = "Empty                   ";
-                    strncpy(slotsObject.slot[i].name, emptySlotName, 25);
+                    strncpy(slotsObject->slot[i].name, emptySlotName, 25);
                 }
-                slotsBinaryFileWrite.write((byte *)&slotsObject, sizeof(slotsObject));
+                slotsBinaryFileWrite.write((byte *)slotsObject, sizeof(*slotsObject));
                 slotsBinaryFileWrite.close();
             } else {
                 slotsBinaryFileRead.close();
@@ -10118,9 +10136,14 @@ void startWebserver()
             int params = request->params();
 
             if (params > 0) {
+                SlotsScratch scratch;
+                if (!scratch.ok()) {
+                    request->send(200, "application/json", "false");
+                    return;
+                }
                 File slotsBinaryFileRead = LittleFS.open(SLOTS_FILE, "r");
                 size_t slotsRead = slotsBinaryFileRead
-                    ? slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject))
+                    ? slotsBinaryFileRead.read((byte *)slotsObject, sizeof(*slotsObject))
                     : 0;
                 if (slotsBinaryFileRead) {
                     slotsBinaryFileRead.close();
@@ -10130,22 +10153,22 @@ void startWebserver()
                 // SLOTS_TOTAL leaves part of slotsObject as stack garbage - and the whole struct
                 // is written back below, so that garbage would become the new slot file.
                 // Rebuild from scratch rather than persisting it.
-                if (slotsRead != sizeof(slotsObject)) {
+                if (slotsRead != sizeof(*slotsObject)) {
                     File slotsBinaryFileWrite = LittleFS.open(SLOTS_FILE, "w");
 
                     for (int i = 0; i < SLOTS_TOTAL; i++) {
-                        slotsObject.slot[i].slot = i;
-                        slotsObject.slot[i].presetID = 0;
-                        slotsObject.slot[i].scanlines = 0;
-                        slotsObject.slot[i].scanlinesStrength = 0;
-                        slotsObject.slot[i].wantVdsLineFilter = false;
-                        slotsObject.slot[i].wantStepResponse = true;
-                        slotsObject.slot[i].wantPeaking = true;
+                        slotsObject->slot[i].slot = i;
+                        slotsObject->slot[i].presetID = 0;
+                        slotsObject->slot[i].scanlines = 0;
+                        slotsObject->slot[i].scanlinesStrength = 0;
+                        slotsObject->slot[i].wantVdsLineFilter = false;
+                        slotsObject->slot[i].wantStepResponse = true;
+                        slotsObject->slot[i].wantPeaking = true;
                         char emptySlotName[25] = "Empty                   ";
-                        strncpy(slotsObject.slot[i].name, emptySlotName, 25);
+                        strncpy(slotsObject->slot[i].name, emptySlotName, 25);
                     }
 
-                    slotsBinaryFileWrite.write((byte *)&slotsObject, sizeof(slotsObject));
+                    slotsBinaryFileWrite.write((byte *)slotsObject, sizeof(*slotsObject));
                     slotsBinaryFileWrite.close();
                 }
 
@@ -10162,19 +10185,19 @@ void startWebserver()
                 String slotName = slotNameParam->value();
 
                 char emptySlotName[25] = "                        ";
-                strncpy(slotsObject.slot[slotIndex].name, emptySlotName, 25);
+                strncpy(slotsObject->slot[slotIndex].name, emptySlotName, 25);
 
-                slotsObject.slot[slotIndex].slot = slotIndex;
-                slotName.toCharArray(slotsObject.slot[slotIndex].name, sizeof(slotsObject.slot[slotIndex].name));
-                slotsObject.slot[slotIndex].presetID = rto->presetID;
-                slotsObject.slot[slotIndex].scanlines = uopt->wantScanlines;
-                slotsObject.slot[slotIndex].scanlinesStrength = uopt->scanlineStrength;
-                slotsObject.slot[slotIndex].wantVdsLineFilter = uopt->wantVdsLineFilter;
-                slotsObject.slot[slotIndex].wantStepResponse = uopt->wantStepResponse;
-                slotsObject.slot[slotIndex].wantPeaking = uopt->wantPeaking;
+                slotsObject->slot[slotIndex].slot = slotIndex;
+                slotName.toCharArray(slotsObject->slot[slotIndex].name, sizeof(slotsObject->slot[slotIndex].name));
+                slotsObject->slot[slotIndex].presetID = rto->presetID;
+                slotsObject->slot[slotIndex].scanlines = uopt->wantScanlines;
+                slotsObject->slot[slotIndex].scanlinesStrength = uopt->scanlineStrength;
+                slotsObject->slot[slotIndex].wantVdsLineFilter = uopt->wantVdsLineFilter;
+                slotsObject->slot[slotIndex].wantStepResponse = uopt->wantStepResponse;
+                slotsObject->slot[slotIndex].wantPeaking = uopt->wantPeaking;
 
                 File slotsBinaryOutputFile = LittleFS.open(SLOTS_FILE, "w");
-                slotsBinaryOutputFile.write((byte *)&slotsObject, sizeof(slotsObject));
+                slotsBinaryOutputFile.write((byte *)slotsObject, sizeof(*slotsObject));
                 slotsBinaryOutputFile.close();
 
                 result = true;
@@ -10203,9 +10226,15 @@ void startWebserver()
                 Ascii8 nextSlot;
                 auto currentSlot = slotIndexMap.indexOf(slot);
 
+                SlotsScratch scratch;
+                if (!scratch.ok()) {
+                    SerialM.println(F("slot remove: out of memory, aborting"));
+                    request->send(200, "application/json", "false");
+                    return;
+                }
                 File slotsBinaryFileRead = LittleFS.open(SLOTS_FILE, "r");
                 size_t slotsRead = slotsBinaryFileRead
-                    ? slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject))
+                    ? slotsBinaryFileRead.read((byte *)slotsObject, sizeof(*slotsObject))
                     : 0;
                 if (slotsBinaryFileRead) {
                     slotsBinaryFileRead.close();
@@ -10214,13 +10243,13 @@ void startWebserver()
                 // currentSlot is -1 whenever presetSlot holds anything that is not a slot
                 // character, and a missing or short file leaves slotsObject as stack garbage,
                 // which the write at the end of this handler would persist as the new slot file.
-                if (currentSlot < 0 || slotsRead != sizeof(slotsObject)) {
+                if (currentSlot < 0 || slotsRead != sizeof(*slotsObject)) {
                     SerialM.println(F("slot remove: slot data unreadable, aborting"));
                     request->send(200, "application/json", "false");
                     return;
                 }
 
-                String slotName = slotsObject.slot[currentSlot].name;
+                String slotName = slotsObject->slot[currentSlot].name;
 
                 // remove preset files
                 LittleFS.remove("/preset_ntsc." + String((char)slot));
@@ -10252,20 +10281,20 @@ void startWebserver()
                     flag += LittleFS.rename("/preset_vga_upscale." + String((char)(nextSlot)), "/preset_vga_upscale." + String((char)slot));
                     flag += LittleFS.rename("/preset_unknown." + String((char)(nextSlot)), "/preset_unknown." + String((char)slot));
 
-                    slotsObject.slot[currentSlot + loopCount].slot = slotsObject.slot[currentSlot + loopCount + 1].slot;
-                    slotsObject.slot[currentSlot + loopCount].presetID = slotsObject.slot[currentSlot + loopCount + 1].presetID;
-                    slotsObject.slot[currentSlot + loopCount].scanlines = slotsObject.slot[currentSlot + loopCount + 1].scanlines;
-                    slotsObject.slot[currentSlot + loopCount].scanlinesStrength = slotsObject.slot[currentSlot + loopCount + 1].scanlinesStrength;
-                    slotsObject.slot[currentSlot + loopCount].wantVdsLineFilter = slotsObject.slot[currentSlot + loopCount + 1].wantVdsLineFilter;
-                    slotsObject.slot[currentSlot + loopCount].wantStepResponse = slotsObject.slot[currentSlot + loopCount + 1].wantStepResponse;
-                    slotsObject.slot[currentSlot + loopCount].wantPeaking = slotsObject.slot[currentSlot + loopCount + 1].wantPeaking;
-                    // slotsObject.slot[currentSlot + loopCount].name = slotsObject.slot[currentSlot + loopCount + 1].name;
-                    strncpy(slotsObject.slot[currentSlot + loopCount].name, slotsObject.slot[currentSlot + loopCount + 1].name, 25);
+                    slotsObject->slot[currentSlot + loopCount].slot = slotsObject->slot[currentSlot + loopCount + 1].slot;
+                    slotsObject->slot[currentSlot + loopCount].presetID = slotsObject->slot[currentSlot + loopCount + 1].presetID;
+                    slotsObject->slot[currentSlot + loopCount].scanlines = slotsObject->slot[currentSlot + loopCount + 1].scanlines;
+                    slotsObject->slot[currentSlot + loopCount].scanlinesStrength = slotsObject->slot[currentSlot + loopCount + 1].scanlinesStrength;
+                    slotsObject->slot[currentSlot + loopCount].wantVdsLineFilter = slotsObject->slot[currentSlot + loopCount + 1].wantVdsLineFilter;
+                    slotsObject->slot[currentSlot + loopCount].wantStepResponse = slotsObject->slot[currentSlot + loopCount + 1].wantStepResponse;
+                    slotsObject->slot[currentSlot + loopCount].wantPeaking = slotsObject->slot[currentSlot + loopCount + 1].wantPeaking;
+                    // slotsObject->slot[currentSlot + loopCount].name = slotsObject->slot[currentSlot + loopCount + 1].name;
+                    strncpy(slotsObject->slot[currentSlot + loopCount].name, slotsObject->slot[currentSlot + loopCount + 1].name, 25);
                     loopCount++;
                 }
 
                 File slotsBinaryFileWrite = LittleFS.open(SLOTS_FILE, "w");
-                slotsBinaryFileWrite.write((byte *)&slotsObject, sizeof(slotsObject));
+                slotsBinaryFileWrite.write((byte *)slotsObject, sizeof(*slotsObject));
                 slotsBinaryFileWrite.close();
                 SerialM.println("Preset \"" + slotName + "\" removed");
                 result = true;
@@ -10404,20 +10433,25 @@ void startWebserver()
     });
 
     server.on("/gbs/restore-filters", HTTP_GET, [](AsyncWebServerRequest *request) {
-        File slotsBinaryFileRead = LittleFS.open(SLOTS_FILE, "r");
+        SlotsScratch scratch; // declared before the gotos so they cannot skip its construction
         bool result = false;
+        if (!scratch.ok()) {
+            goto fail;
+        }
+        {
+        File slotsBinaryFileRead = LittleFS.open(SLOTS_FILE, "r");
         if (slotsBinaryFileRead) {
-            size_t slotsRead = slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject));
+            size_t slotsRead = slotsBinaryFileRead.read((byte *)slotsObject, sizeof(*slotsObject));
             slotsBinaryFileRead.close();
-            if (slotsRead != sizeof(slotsObject)) {
-                goto fail; // short file, the rest of slotsObject is stack garbage
+            if (slotsRead != sizeof(*slotsObject)) {
+                goto fail; // short file, the rest of slotsObject was never filled in
             }
             auto currentSlot = slotIndexMap.indexOf(uopt->presetSlot);
             if (currentSlot == -1) {
                 goto fail;
             }
 
-            uopt->wantScanlines = slotsObject.slot[currentSlot].scanlines;
+            uopt->wantScanlines = slotsObject->slot[currentSlot].scanlines;
 
             SerialM.print(F("slot: "));
             SerialM.println(uopt->presetSlot);
@@ -10430,11 +10464,12 @@ void startWebserver()
             }
             saveUserPrefs();
 
-            uopt->scanlineStrength = slotsObject.slot[currentSlot].scanlinesStrength;
-            uopt->wantVdsLineFilter = slotsObject.slot[currentSlot].wantVdsLineFilter;
-            uopt->wantStepResponse = slotsObject.slot[currentSlot].wantStepResponse;
-            uopt->wantPeaking = slotsObject.slot[currentSlot].wantPeaking;
+            uopt->scanlineStrength = slotsObject->slot[currentSlot].scanlinesStrength;
+            uopt->wantVdsLineFilter = slotsObject->slot[currentSlot].wantVdsLineFilter;
+            uopt->wantStepResponse = slotsObject->slot[currentSlot].wantStepResponse;
+            uopt->wantPeaking = slotsObject->slot[currentSlot].wantPeaking;
             result = true;
+        }
         }
 
         fail:
