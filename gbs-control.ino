@@ -224,12 +224,26 @@ static uint8_t lastSegment = 0xFF; // GBS segment for direct access
 // serial mirror class for websocket logs
 class SerialMirror : public Stream
 {
+    // The websocket transmit path allocates, so it has to stand down when the heap gets low. It
+    // used to do that by disconnecting the client at 20000 free, which is a poor place to draw the
+    // line: a board that simply idles near that figure loses its debug window entirely and for
+    // good, because every print drops the connection the browser has just re-established, twice a
+    // second, forever - with nothing anywhere saying why. Skipping the broadcast has the same
+    // protective effect without ending the session, so only genuinely low heap disconnects now.
+    static bool wantBroadcast()
+    {
+        uint32_t heap = ESP.getFreeHeap();
+        if (heap < 8000) {
+            webSocket.disconnect();
+            return false;
+        }
+        return heap > 12000;
+    }
+
     size_t write(const uint8_t *data, size_t size)
     {
-        if (ESP.getFreeHeap() > 20000) {
+        if (wantBroadcast()) {
             webSocket.broadcastTXT(data, size);
-        } else {
-            webSocket.disconnect();
         }
         Serial.write(data, size);
         return size;
@@ -237,10 +251,8 @@ class SerialMirror : public Stream
 
     size_t write(const char *data, size_t size)
     {
-        if (ESP.getFreeHeap() > 20000) {
+        if (wantBroadcast()) {
             webSocket.broadcastTXT(data, size);
-        } else {
-            webSocket.disconnect();
         }
         Serial.write(data, size);
         return size;
@@ -248,10 +260,8 @@ class SerialMirror : public Stream
 
     size_t write(uint8_t data)
     {
-        if (ESP.getFreeHeap() > 20000) {
+        if (wantBroadcast()) {
             webSocket.broadcastTXT(&data, 1);
-        } else {
-            webSocket.disconnect();
         }
         Serial.write(data);
         return 1;
@@ -259,10 +269,8 @@ class SerialMirror : public Stream
 
     size_t write(char data)
     {
-        if (ESP.getFreeHeap() > 20000) {
+        if (wantBroadcast()) {
             webSocket.broadcastTXT(&data, 1);
-        } else {
-            webSocket.disconnect();
         }
         Serial.write(data);
         return 1;
