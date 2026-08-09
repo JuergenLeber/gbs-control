@@ -9051,6 +9051,39 @@ void loop()
                 delay(120);
                 SerialM.println(F("HV probe done, restored"));
             } break;
+            case 'Q': {
+                // Black level and brightness state, for diagnosing a grey black or an over bright
+                // picture without a serial port: single character commands are the only ones the
+                // web UI can send (/sc takes one character), and the multistage register read
+                // cannot be reached that way.
+                //
+                // One printf per line on purpose. SerialMirror sends a websocket frame per write()
+                // call, and Print::print() of a number emits one call per digit, so a line built
+                // from several prints tends to reach the debug window with its numbers missing.
+                //
+                // printf_P, not printf: a plain string literal lives in DRAM on this part, and
+                // format strings this long cost heap that the websocket log needs - SerialMirror
+                // drops the connection below 20k free, and the web handlers stop answering below
+                // 10k. Same reason the rest of the file wraps its literals in F().
+                SerialM.printf_P(PSTR("clamp: positionIsSet %d, 5_57_0 no_clamp %d, 5_56_2 manual %d, window 0x%03X..0x%03X\n"),
+                    rto->clampPositionIsSet ? 1 : 0,
+                    GBS::SP_NO_CLAMP_REG::read(),
+                    GBS::SP_CLAMP_MANUAL::read(),
+                    GBS::SP_CS_CLP_ST::read(),
+                    GBS::SP_CS_CLP_SP::read());
+                SerialM.printf_P(PSTR("adc: gain R 0x%02X G 0x%02X B 0x%02X, offset R 0x%02X G 0x%02X B 0x%02X\n"),
+                    GBS::ADC_RGCTRL::read(), GBS::ADC_GGCTRL::read(), GBS::ADC_BGCTRL::read(),
+                    GBS::ADC_ROFCTRL::read(), GBS::ADC_GOFCTRL::read(), GBS::ADC_BOFCTRL::read());
+                // adco holds what a preset load or the auto gain run last decided, which is what
+                // gets written back on the next preset load - not necessarily what is live above
+                SerialM.printf_P(PSTR("auto gain %d, stored gain R 0x%02X G 0x%02X B 0x%02X, offset R 0x%02X G 0x%02X B 0x%02X\n"),
+                    uopt->enableAutoGain ? 1 : 0,
+                    adco->r_gain, adco->g_gain, adco->b_gain,
+                    adco->r_off, adco->g_off, adco->b_off);
+                SerialM.printf_P(PSTR("source: preset mode %d, detected mode %d, csync %d, stable %d, h %d, heap %d\n"),
+                    rto->videoStandardInput, getVideoMode(), rto->syncTypeCsync ? 1 : 0,
+                    rto->continousStableCounter, GBS::HPERIOD_IF::read(), ESP.getFreeHeap());
+            } break;
             case ':':
                 externalClockGenSyncInOutRate();
                 break;
@@ -10323,6 +10356,19 @@ void startWebserver()
 
     server.on("/version/get", HTTP_GET, [](AsyncWebServerRequest *request) {
         request->send(200, "application/json", "{\"version\":\"" GBS_VERSION "\"}");
+    });
+
+    // Deliberately without the free heap check the other handlers use: this is what is left to
+    // read when the heap is the problem. SerialMirror drops the websocket below 20k free, which
+    // empties the debug window, and /sc stops accepting commands below 10k, which makes the UI
+    // buttons look dead. Neither says so anywhere the user can see.
+    server.on("/status/get", HTTP_GET, [](AsyncWebServerRequest *request) {
+        char buf[224];
+        snprintf_P(buf, sizeof(buf),
+            PSTR("{\"heap\":%u,\"heapFrag\":%u,\"maxBlock\":%u,\"uptime\":%lu,\"wsClients\":%d,\"resetReason\":\"%s\"}"),
+            ESP.getFreeHeap(), ESP.getHeapFragmentation(), ESP.getMaxFreeBlockSize(),
+            millis() / 1000, webSocket.connectedClients(), ESP.getResetReason().c_str());
+        request->send(200, "application/json", buf);
     });
 
     server.on("/hostname/set", HTTP_POST, [](AsyncWebServerRequest *request) {
