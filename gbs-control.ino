@@ -6531,7 +6531,20 @@ void runSyncWatcher()
                 }
             }
         }
-    } else if (getStatus16SpHsStable() && detectedVideoMode != 0 && rto->videoStandardInput != 15 && (rto->videoStandardInput == detectedVideoMode)) {
+    // The second term is the same exception the coast setup in loop() makes: the MD unit's mode
+    // bits stay 0 for some csync SD sources however long they run, so requiring a named mode here
+    // means continousStableCounter never leaves 0 for them. Everything that waits on that counter
+    // then never happens - the clamp retry at 4, autoBestHtotal at 10, frame time lock at 20, the
+    // post preset stage that syncs the external clock generator at 35, auto gain at 90 - while the
+    // picture itself is perfectly stable. Sync loss still resets the counter through the branches
+    // above, and HSACT going away takes getStatus16SpHsStable() with it, so an absent source
+    // cannot accumulate here.
+    // Gated on genuineSyncLoss rather than noSyncCounter: the counter is only cleared inside this
+    // branch, so testing it here would let the first sync blip lock a mode-less source out of the
+    // branch permanently - it could never get back in to clear what keeps it out.
+    } else if (getStatus16SpHsStable() && rto->videoStandardInput != 15 &&
+               ((detectedVideoMode != 0 && rto->videoStandardInput == detectedVideoMode) ||
+                (rto->syncTypeCsync && videoStandardInputIsPalNtscSd() && !genuineSyncLoss))) {
         // last used mode reappeared / stable again
         if (rto->continousStableCounter < 255) {
             rto->continousStableCounter++;
