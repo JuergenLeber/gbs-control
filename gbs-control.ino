@@ -5020,7 +5020,20 @@ void updateClampPosition()
     }
     // this is required especially on mode changes with ypbpr
     if (getVideoMode() == 0) {
-        return;
+        // ... but the IF mode bits stay 0 for some csync SD sources even with sync perfectly
+        // valid - the same thing the coast setup in loop() has to work around. Returning here for
+        // those leaves the clamp locked off for good: every preset load forces SP_NO_CLAMP_REG to
+        // 1 (writeProgramArrayNew patches 5_57) and only a successful run through here clears it
+        // again. With no clamp the AC coupled input has nothing holding its back porch, so black
+        // drifts upwards over the first seconds and stays there - a grey that fades in.
+        // The measurement below stands on its own: it samples HPERIOD_IF 16 times and gives up
+        // unless the readings agree, so a source that is not actually locked still cannot get a
+        // clamp position out of it.
+        boolean csyncSdHsyncStable = rto->syncTypeCsync && videoStandardInputIsPalNtscSd() &&
+            getStatus16SpHsStable() && rto->noSyncCounter == 0;
+        if (!csyncSdHsyncStable) {
+            return;
+        }
     }
 
     if (rto->inputIsYpBpR) {
