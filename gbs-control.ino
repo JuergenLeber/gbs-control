@@ -5973,6 +5973,10 @@ void runSyncWatcher()
     static uint8_t sourceGoneProbeCount = 0;
     // one shot guard for the fallback preset used on sources the MD unit cannot classify
     static boolean fallbackPresetTried = false;
+    // set once the MD unit has named a mode for the source that is currently attached, cleared by
+    // the teardown below. Tells a source that never classified apart from one that classified fine
+    // and is only glitching, which read identically in a single pass of the sync watcher.
+    static boolean sourceWasClassified = false;
 
     uint16_t thisStableLineCount = 0;
     uint8_t detectedVideoMode = getVideoMode();
@@ -6170,10 +6174,20 @@ void runSyncWatcher()
     // the HV input off, leaving the vertical free running: horizontally locked, picture rolling,
     // mode never resolving. probeDiscreteVSync() can tell the two apart, but only once there is
     // H lock, so input detection is too early for it. Retry here, where the timing has settled.
+    //
+    // Only for a source the MD unit never managed to name. One that did and then dropped to mode 0
+    // is glitching, not misjudged - 15kHz CSync sources do that routinely (see the CRTC note above),
+    // and probing them is actively harmful: the probe turns SOG slicing off for a third of a second,
+    // which for a source whose sync only arrives that way is a sync dropout, followed by a frame
+    // sync and sampling phase re-lock. Repeated every 3s for as long as the glitch lasts.
     {
         static uint16_t noModeWithCsyncCounter = 0;
 
-        if (!genuineSyncLoss && rto->syncTypeCsync && detectedVideoMode == 0 &&
+        if (detectedVideoMode > 0) {
+            sourceWasClassified = true;
+        }
+
+        if (!genuineSyncLoss && rto->syncTypeCsync && detectedVideoMode == 0 && !sourceWasClassified &&
             rto->videoStandardInput > 0 && rto->videoStandardInput < 14) {
             // syncwatcher runs every 20ms, so this retries every ~3s for as long as the source
             // stays in this state. Deliberately not one shot: the early attempts land while the
@@ -7332,6 +7346,7 @@ void runSyncWatcher()
         GBS::DAC_RGBS_PWDNZ::write(0); // 0 = disable DAC
         rto->noSyncCounter = 0;
         fallbackPresetTried = false; // full teardown, so the fallback is worth a fresh attempt
+        sourceWasClassified = false; // whatever turns up next has to prove itself again
         SerialM.println();
         goLowPowerWithInputDetection(); // does not further nest, so it can be called here // sets reset parameters
     }
