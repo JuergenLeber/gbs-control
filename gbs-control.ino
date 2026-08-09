@@ -9181,6 +9181,10 @@ void loop()
                 SerialM.printf_P(PSTR("source: preset mode %d, detected mode %d, csync %d, stable %d, h %d, heap %d\n"),
                     rto->videoStandardInput, getVideoMode(), rto->syncTypeCsync ? 1 : 0,
                     rto->continousStableCounter, GBS::HPERIOD_IF::read(), ESP.getFreeHeap());
+                SerialM.printf_P(PSTR("sync: sog %d (max %d), noSync %d, HSACT %d, hs stable %d, dac %d, syncout %d\n"),
+                    rto->currentLevelSOG, rto->thisSourceMaxLevelSOG, rto->noSyncCounter,
+                    GBS::STATUS_SYNC_PROC_HSACT::read(), getStatus16SpHsStable() ? 1 : 0,
+                    GBS::DAC_RGBS_PWDNZ::read(), GBS::PAD_SYNC_OUT_ENZ::read());
             } break;
             case ':':
                 externalClockGenSyncInOutRate();
