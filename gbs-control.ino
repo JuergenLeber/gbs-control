@@ -6423,6 +6423,13 @@ void runSyncWatcher()
             if (sourceGoneProbeCount >= 2 && GBS::DAC_RGBS_PWDNZ::read() == 1) {
                 SerialM.println(F("source gone, blanking output"));
                 GBS::DAC_RGBS_PWDNZ::write(0); // black output instead of a frozen garbage frame
+                // Blanking alone leaves sync going out, so the display sits there showing black
+                // rather than dropping into standby - for the ~40s until the teardown at 0x07fe
+                // stops it. Nothing is being displayed anyway, so stop sync too and let the
+                // display power down. Both come back together in the "stable again" branch below.
+                if (!uopt->wantOutputComponent) {
+                    GBS::PAD_SYNC_OUT_ENZ::write(1); // disable sync out
+                }
             }
 
             resetSyncProcessor();
@@ -6606,6 +6613,9 @@ void runSyncWatcher()
             unfreezeVideo();           // called 2nd time here to make sure
             if (GBS::DAC_RGBS_PWDNZ::read() == 0) {
                 GBS::DAC_RGBS_PWDNZ::write(1); // re-enable output if it was blanked on source loss
+                if (!uopt->wantOutputComponent) {
+                    GBS::PAD_SYNC_OUT_ENZ::write(0); // and sync with it, if that was stopped too
+                }
             }
         }
 
