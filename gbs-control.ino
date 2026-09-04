@@ -1179,21 +1179,49 @@ boolean probeDiscreteVSync(uint16_t *measuredLines)
     delay(260); // SP needs a while before the counters settle
 
     boolean flaggedByChip = GBS::STATUS_SYNC_PROC_VSACT::read() == 1;
-    boolean found = flaggedByChip;
-    uint16_t lineCount = GBS::STATUS_SYNC_PROC_VTOTAL::read();
 
+    // Judge the line count by the median of a handful of samples, not by the first one. These
+    // status registers flicker: STATUS_SYNC_PROC_HTOTAL is known to return single digit garbage
+    // between two good reads (see the CRTC note in runSyncWatcher) and VTOTAL does the same. The
+    // test this replaces anchored on the first sample and bailed on the first disagreement, so a
+    // single flickered read out of nine reported a source with a perfectly steady line count as
+    // having no vertical at all. That verdict is self sustaining: a source called CSync gets its
+    // HV input gated off, which is the one state in which it can never be measured again.
+    const uint8_t sampleCount = 9;
+    uint16_t samples[sampleCount];
+    for (uint8_t i = 0; i < sampleCount; i++) {
+        if (i != 0) {
+            delay(20);
+        }
+        samples[i] = GBS::STATUS_SYNC_PROC_VTOTAL::read();
+    }
+
+    uint16_t sorted[sampleCount];
+    for (uint8_t i = 0; i < sampleCount; i++) { // insertion sort, nine elements
+        uint16_t value = samples[i];
+        int8_t j = (int8_t)i - 1;
+        while (j >= 0 && sorted[j] > value) {
+            sorted[j + 1] = sorted[j];
+            j--;
+        }
+        sorted[j + 1] = value;
+    }
+    uint16_t lineCount = sorted[sampleCount / 2];
+
+    boolean found = flaggedByChip;
     if (!found) {
         // 200 excludes the free running 0, 1300 the saturated 11 bit ceiling
         if (lineCount >= 200 && lineCount <= 1300) {
-            found = true;
-            for (uint8_t i = 0; i < 8; i++) {
-                delay(20);
-                uint16_t now = GBS::STATUS_SYNC_PROC_VTOTAL::read();
-                if (now < (lineCount - 2) || now > (lineCount + 2)) {
-                    found = false;
-                    break;
+            uint8_t agreeing = 0;
+            for (uint8_t i = 0; i < sampleCount; i++) {
+                if ((samples[i] + 2) >= lineCount && samples[i] <= (lineCount + 2)) {
+                    agreeing++;
                 }
             }
+            // two thirds. A CSync source reads 0 or wanders across the whole range here, so it
+            // cannot reach this even with the outlier tolerance; a source with a real vertical
+            // misses at most the odd flickered sample.
+            found = (agreeing >= 6);
         }
     }
 
@@ -6028,6 +6056,11 @@ void runSyncWatcher()
     // the teardown below. Tells a source that never classified apart from one that classified fine
     // and is only glitching, which read identically in a single pass of the sync watcher.
     static boolean sourceWasClassified = false;
+    // counts consecutive passes with an unknown mode while sync is active, and the latch it sets.
+    // At function scope so the discrete VSync retry can drop the latch when it reclassifies the
+    // source, and so the teardown can clear it for the next one.
+    static uint8_t modeUnknownCounter = 0;
+    static boolean crtcTimingHold = false;
 
     uint16_t thisStableLineCount = 0;
     uint8_t detectedVideoMode = getVideoMode();
@@ -6177,6 +6210,64 @@ void runSyncWatcher()
         genuineSyncLoss = rawSyncLoss;
     }
 
+    // A source with separate H/V sync whose vertical the SP refuses to flag (0_16 bit 3 stays
+    // low no matter how the V detect thresholds are set) gets classified as CSync. That gates
+    // the HV input off, leaving the vertical free running: horizontally locked, picture rolling,
+    // mode never resolving. probeDiscreteVSync() can tell the two apart, but only once there is
+    // H lock, so input detection is too early for it. Retry here, where the timing has settled.
+    //
+    // Probing is not free: it turns SOG slicing off for a third of a second, which for a source
+    // whose sync only arrives that way is a sync dropout followed by a frame sync and sampling
+    // phase re-lock. 15kHz CSync sources drop to mode 0 routinely (see the CRTC note below), so
+    // one that has classified before has to hold mode 0 far longer before it is worth disturbing.
+    {
+        static uint16_t noModeWithCsyncCounter = 0;
+
+        if (detectedVideoMode > 0) {
+            sourceWasClassified = true;
+        }
+
+        if (!genuineSyncLoss && rto->syncTypeCsync && detectedVideoMode == 0 &&
+            rto->videoStandardInput > 0 && rto->videoStandardInput < 14) {
+            // syncwatcher runs every 20ms, so a source the MD unit never named is retried every
+            // ~3s for as long as it stays in this state. Deliberately not one shot: the early
+            // attempts land while the board is still settling, where the probe can only ever
+            // report nothing found. No pre-check that the horizontal has locked:
+            // STATUS_SYNC_PROC_HTOTAL flickers between the real total and single digit garbage
+            // between consecutive reads, so it cannot carry that judgement. The probe itself
+            // reports what it measured, and it costs little to repeat until the board has settled
+            // enough to answer.
+            //
+            // A source that did classify once and then stopped gets the same treatment, but only
+            // after ~30s of uninterrupted mode 0. A csync glitch lasts frames, not half a minute,
+            // and any return to a named mode resets the counter below, so this stays clear of the
+            // glitching 15kHz sources the probe would disturb. Excluding them outright, as this
+            // did, leaves no way back at all: an Atari that boots in a colour mode and then
+            // switches itself to 71Hz mono - which the MD unit has no profile for - latches
+            // sourceWasClassified for good, and the only thing that clears it is the full teardown
+            // at noSyncCounter 0x07fe, which cannot happen while HSACT stays high.
+            uint16_t retryAfter = sourceWasClassified ? 1500 : 150;
+            if (++noModeWithCsyncCounter >= retryAfter) {
+                noModeWithCsyncCounter = 0;
+                if (probeDiscreteVSync(NULL)) {
+                    SerialM.println(F("CSync assumed, but source has discrete VSync > RGB/HV"));
+                    rto->syncTypeCsync = false;
+                    // the source is about to be driven from its own HV pins, so whatever the CRTC
+                    // hold below latched while it was free running no longer describes anything.
+                    // Left set it would return early on every pass through mode 15 as well.
+                    crtcTimingHold = false;
+                    modeUnknownCounter = 0;
+                    rto->videoStandardInput = 15;
+                    applyPresets(rto->videoStandardInput);
+                    delay(300);
+                    return;
+                }
+            }
+        } else {
+            noModeWithCsyncCounter = 0;
+        }
+    }
+
     // Detect CRTC timing changes (e.g. non-standard horizontal total) that confuse mode detection
     // while keeping HSACT active. STATUS_SYNC_PROC_HTOTAL overflows its 12-bit register for long
     // lines, MODE reads 0, but genuineSyncLoss stays false because HSACT never drops.
@@ -6188,10 +6279,9 @@ void runSyncWatcher()
     // and ultimately a wrong preset being applied.
     // Instead: block all recovery machinery while the anomaly lasts, then on restore trigger a
     // targeted framesync + phase reset so the GBS re-locks cleanly to the reverted timing.
+    // Must stay below the discrete VSync retry: the hold returns early for as long as the mode
+    // reads unknown, and a source that is misjudged as CSync reads unknown forever.
     {
-        static uint8_t modeUnknownCounter = 0;
-        static boolean crtcTimingHold = false;
-
         if (crtcTimingHold) {
             if (!genuineSyncLoss && detectedVideoMode == 0) {
                 return; // mode still unknown: skip all recovery machinery
@@ -6217,49 +6307,6 @@ void runSyncWatcher()
             }
         } else if (!crtcTimingHold) {
             modeUnknownCounter = 0;
-        }
-    }
-
-    // A source with separate H/V sync whose vertical the SP refuses to flag (0_16 bit 3 stays
-    // low no matter how the V detect thresholds are set) gets classified as CSync. That gates
-    // the HV input off, leaving the vertical free running: horizontally locked, picture rolling,
-    // mode never resolving. probeDiscreteVSync() can tell the two apart, but only once there is
-    // H lock, so input detection is too early for it. Retry here, where the timing has settled.
-    //
-    // Only for a source the MD unit never managed to name. One that did and then dropped to mode 0
-    // is glitching, not misjudged - 15kHz CSync sources do that routinely (see the CRTC note above),
-    // and probing them is actively harmful: the probe turns SOG slicing off for a third of a second,
-    // which for a source whose sync only arrives that way is a sync dropout, followed by a frame
-    // sync and sampling phase re-lock. Repeated every 3s for as long as the glitch lasts.
-    {
-        static uint16_t noModeWithCsyncCounter = 0;
-
-        if (detectedVideoMode > 0) {
-            sourceWasClassified = true;
-        }
-
-        if (!genuineSyncLoss && rto->syncTypeCsync && detectedVideoMode == 0 && !sourceWasClassified &&
-            rto->videoStandardInput > 0 && rto->videoStandardInput < 14) {
-            // syncwatcher runs every 20ms, so this retries every ~3s for as long as the source
-            // stays in this state. Deliberately not one shot: the early attempts land while the
-            // board is still settling, where the probe can only ever report nothing found.
-            // No pre-check that the horizontal has locked: STATUS_SYNC_PROC_HTOTAL flickers
-            // between the real total and single digit garbage between consecutive reads, so it
-            // cannot carry that judgement. The probe itself reports what it measured, and it
-            // costs little to repeat until the board has settled enough to answer.
-            if (++noModeWithCsyncCounter >= 150) {
-                noModeWithCsyncCounter = 0;
-                if (probeDiscreteVSync(NULL)) {
-                    SerialM.println(F("CSync assumed, but source has discrete VSync > RGB/HV"));
-                    rto->syncTypeCsync = false;
-                    rto->videoStandardInput = 15;
-                    applyPresets(rto->videoStandardInput);
-                    delay(300);
-                    return;
-                }
-            }
-        } else {
-            noModeWithCsyncCounter = 0;
         }
     }
 
@@ -7426,6 +7473,8 @@ void runSyncWatcher()
         rto->noSyncCounter = 0;
         fallbackPresetTried = false; // full teardown, so the fallback is worth a fresh attempt
         sourceWasClassified = false; // whatever turns up next has to prove itself again
+        crtcTimingHold = false;      // nothing left to hold, and it must not greet the next source
+        modeUnknownCounter = 0;
         SerialM.println();
         goLowPowerWithInputDetection(); // does not further nest, so it can be called here // sets reset parameters
     }
