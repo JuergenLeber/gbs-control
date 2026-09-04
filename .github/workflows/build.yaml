@@ -13,7 +13,9 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        env: [d1_mini]
+        # d1_mini_nowifi is the ENABLE_WIFI=0 build: no web UI, no OTA, radio never
+        # started. Operated from the OLED menu only.
+        env: [d1_mini, d1_mini_nowifi]
 
     steps:
       - uses: actions/checkout@v4
@@ -64,12 +66,20 @@ jobs:
           name: firmware-d1_mini
           path: artifacts/d1_mini
 
+      - name: Download d1_mini_nowifi firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware-d1_mini_nowifi
+          path: artifacts/d1_mini_nowifi
+
       - name: Rename firmware files
         run: |
-          mv artifacts/d1_mini/firmware.bin  artifacts/GBSC-d1_mini-${{ github.ref_name }}.bin
+          mv artifacts/d1_mini/firmware.bin         artifacts/GBSC-d1_mini-${{ github.ref_name }}.bin
+          mv artifacts/d1_mini_nowifi/firmware.bin  artifacts/GBSC-d1_mini_nowifi-${{ github.ref_name }}.bin
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/GBSC-d1_mini-${{ github.ref_name }}.bin
+            artifacts/GBSC-d1_mini_nowifi-${{ github.ref_name }}.bin
