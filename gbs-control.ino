@@ -1189,15 +1189,23 @@ boolean probeDiscreteVSync(uint16_t *measuredLines)
     // HV input gated off, which is the one state in which it can never be measured again.
     const uint8_t sampleCount = 9;
     uint16_t samples[sampleCount];
+    uint8_t taken = 0;
     for (uint8_t i = 0; i < sampleCount; i++) {
         if (i != 0) {
             delay(20);
         }
-        samples[i] = GBS::STATUS_SYNC_PROC_VTOTAL::read();
+        samples[taken++] = GBS::STATUS_SYNC_PROC_VTOTAL::read();
+        // A flat zero is what the counter reads with no H lock, which is the state every probe
+        // taken before a preset has been applied is in - the common case, and one that can never
+        // end in anything but "none". A source with a vertical does not read zero three times
+        // running, so stopping here costs nothing and returns the rest of the sampling window.
+        if (taken == 3 && samples[0] == 0 && samples[1] == 0 && samples[2] == 0) {
+            break;
+        }
     }
 
     uint16_t sorted[sampleCount];
-    for (uint8_t i = 0; i < sampleCount; i++) { // insertion sort, nine elements
+    for (uint8_t i = 0; i < taken; i++) { // insertion sort, at most nine elements
         uint16_t value = samples[i];
         int8_t j = (int8_t)i - 1;
         while (j >= 0 && sorted[j] > value) {
@@ -1206,22 +1214,22 @@ boolean probeDiscreteVSync(uint16_t *measuredLines)
         }
         sorted[j + 1] = value;
     }
-    uint16_t lineCount = sorted[sampleCount / 2];
+    uint16_t lineCount = sorted[taken / 2];
 
     boolean found = flaggedByChip;
     if (!found) {
         // 200 excludes the free running 0, 1300 the saturated 11 bit ceiling
         if (lineCount >= 200 && lineCount <= 1300) {
             uint8_t agreeing = 0;
-            for (uint8_t i = 0; i < sampleCount; i++) {
+            for (uint8_t i = 0; i < taken; i++) {
                 if ((samples[i] + 2) >= lineCount && samples[i] <= (lineCount + 2)) {
                     agreeing++;
                 }
             }
-            // two thirds. A CSync source reads 0 or wanders across the whole range here, so it
-            // cannot reach this even with the outlier tolerance; a source with a real vertical
-            // misses at most the odd flickered sample.
-            found = (agreeing >= 6);
+            // two thirds of whatever was sampled. A CSync source reads 0 or wanders across the
+            // whole range here, so it cannot reach this even with the outlier tolerance; a source
+            // with a real vertical misses at most the odd flickered sample.
+            found = ((agreeing * 3) >= (taken * 2));
         }
     }
 
@@ -6401,13 +6409,37 @@ void runSyncWatcher()
         // H lock before it can answer. Left alone the source stays here indefinitely.
         // Load the fallback preset once to establish lock and let the normal machinery continue.
         // Reached by anything the MD unit has no profile for, e.g. Atari ST high res at 35.7kHz.
-        if (rto->noSyncCounter >= 300 && !fallbackPresetTried && rto->videoStandardInput == 0 &&
+        // 200, not 300: the recovery block at 150 above is the last thing that can still make the
+        // MD unit name this source - it resets the sync processor and the mode detect unit and
+        // re-optimizes the SOG level. Sitting out another 100 passes after that has had a full
+        // second to bear fruit only adds to the time the screen stays dark. Firing early is cheap
+        // even when it is wrong: the format change branch below replaces the fallback preset as
+        // soon as a real mode does turn up.
+        if (rto->noSyncCounter >= 200 && !fallbackPresetTried && rto->videoStandardInput == 0 &&
             GBS::STATUS_SYNC_PROC_HSACT::read() == 1) {
             fallbackPresetTried = true;
             SerialM.println(F("\nHSync present but no mode found, applying fallback preset"));
             rto->noSyncCounter = 0;
             applyPresets(0); // overrides to 480p60 and re-checks the sync type
             delay(300);
+
+            // The preset has just given the PLL the H lock that probeDiscreteVSync() needs, and
+            // this is the one place that knows a probe is worth taking right now: HSync solid, no
+            // mode, a preset freshly applied, nothing else pending. The sync type applyPresets()
+            // decided a moment ago cannot be trusted - it probed before this preset existed, with
+            // no lock, where the answer can only ever be "none". Asking again here saves the ~3s
+            // the periodic retry above would otherwise spend rediscovering the same thing. A
+            // source that really is CSync answers "none" and loses only the probe's own third of
+            // a second, and the periodic retry still covers the case where the lock needs longer.
+            if (rto->syncTypeCsync && probeDiscreteVSync(NULL)) {
+                SerialM.println(F("fallback preset locked, source has discrete VSync > RGB/HV"));
+                rto->syncTypeCsync = false;
+                crtcTimingHold = false;
+                modeUnknownCounter = 0;
+                rto->videoStandardInput = 15;
+                applyPresets(rto->videoStandardInput);
+                delay(300);
+            }
             return;
         }
 
