@@ -4491,6 +4491,15 @@ void applyPresets(uint8_t result)
         return;
     }
 
+    if (uopt->presetPreference == OutputCustomized) {
+        // The Force 60Hz conversion above is skipped for custom presets, but one saved while it
+        // was active carries 60Hz timings and says so in 1_2C bit 2, restored with bank 1. Such a
+        // preset is saved and reloaded as NTSC (videoStandardInput holds the converted mode) and,
+        // after a source change, found as PAL, so this has to cover both branches. Without the
+        // flag, the external clock would be scaled back to the 50Hz source rate.
+        rto->presetIsPalForce60 = GBS::GBS_OPTION_PALFORCED60_ENABLED::read();
+    }
+
     rto->videoStandardInput = result;
     if (waitExtra) {
         // extra time needed for digital resets, so that autobesthtotal works first attempt
