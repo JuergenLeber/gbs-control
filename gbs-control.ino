@@ -406,6 +406,13 @@ void externalClockGenSyncInOutRate()
     if (rto->outModeHdBypass) {
         return;
     }
+    // Force 60Hz runs a 50Hz source through a 60Hz preset on purpose. Scaling the clock by
+    // source / output rate would pull the output back to 50Hz with every line rate at 5/6 of
+    // nominal (1280x1024 at ~53kHz), which monitors report as out of range. Keep the preset's
+    // nominal clock, which doPostPresetLoadSteps() has already set.
+    if (rto->presetIsPalForce60) {
+        return;
+    }
     if (GBS::PLL648_CONTROL_01::read() != 0x75) {
         return;
     }
@@ -9364,7 +9371,8 @@ void loop()
     }
 
     // run FrameTimeLock if enabled
-    if (uopt->enableFrameTimeLock && rto->sourceDisconnected == false && rto->autoBestHtotalEnabled &&
+    // (not under Force 60Hz: a 60Hz output cannot be locked to a 50Hz source)
+    if (uopt->enableFrameTimeLock && !rto->presetIsPalForce60 && rto->sourceDisconnected == false && rto->autoBestHtotalEnabled &&
         rto->syncWatcherEnabled && FrameSync::ready() && millis() - lastVsyncLock > FrameSyncAttrs::lockInterval && rto->continousStableCounter > 20 && rto->noSyncCounter == 0)
     {
         uint16_t htotal = GBS::STATUS_SYNC_PROC_HTOTAL::read();
