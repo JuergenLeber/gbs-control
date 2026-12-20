@@ -393,6 +393,26 @@ void externalClockGenResetClock()
     SerialM.println(rto->freqExtClockGen);
 }
 
+// Source field rate that several samples agree on, 0 if the source is too unstable to tell.
+float getStableSourceFieldRate()
+{
+    uint8_t testBusSelBackup = GBS::TEST_BUS_SEL::read();
+    uint8_t ifBusSelBackup = GBS::IF_TEST_SEL::read();
+    uint8_t debugPinBackup = GBS::PAD_BOUT_EN::read();
+
+    GBS::PAD_BOUT_EN::write(1);  // enable output to pin for test
+    GBS::IF_TEST_SEL::write(3);  // IF averaged frame time
+    GBS::TEST_BUS_SEL::write(0); // needs decimation + if
+
+    uint32_t ticks = FrameSync::getStablePulseTicks();
+
+    GBS::TEST_BUS_SEL::write(testBusSelBackup);
+    GBS::IF_TEST_SEL::write(ifBusSelBackup);
+    GBS::PAD_BOUT_EN::write(debugPinBackup);
+
+    return ticks > 0 ? (ESP.getCpuFreqMHz() * 1000000) / (float)ticks : 0.0f;
+}
+
 void externalClockGenSyncInOutRate()
 {
     fsDebugPrintf("externalClockGenSyncInOutRate()\n");
@@ -417,7 +437,9 @@ void externalClockGenSyncInOutRate()
         return;
     }
 
-    float sfr = getSourceFieldRate(0);
+    // One glitched period here would move the output clock by some percent in a single step, which
+    // monitors answer with a loss of sync. When this gives up, loop() asks again later.
+    float sfr = getStableSourceFieldRate();
     if (sfr < 47.0f || sfr > 86.0f) {
         SerialM.print(F("sync skipped sfr wrong: "));
         SerialM.println(sfr);
@@ -2907,6 +2929,9 @@ boolean runAutoBestHTotal()
                 yield();
                 uint16_t bestHTotal = FrameSync::init(); // critical task
                 yield();
+                if (bestHTotal == 0) {
+                    lastVsyncLock = millis(); // no usable measurement, space out the retries
+                }
 
                 GBS::TEST_BUS_SEL::write(testBusSelBackup); // always restore from backup (TB has changed)
                 if (vdsBusSelBackup != 0)
@@ -3191,6 +3216,7 @@ boolean applyBestHTotal(uint16_t bestHTotal)
             ;
 
         GBS::VDS_HSYNC_RST::write(bestHTotal);
+        FrameSync::clearFrequency(); // clocks per output frame just changed, loop() measures it again
         GBS::VDS_DIS_HB_ST::write(h_blank_display_start_position);
         GBS::VDS_DIS_HB_SP::write(h_blank_display_stop_position);
         GBS::VDS_HB_ST::write(h_blank_memory_start_position);
@@ -9411,7 +9437,11 @@ void loop()
             } else {
                 success = FrameSync::runVsync(uopt->frameTimeLockMethod);
             }
-            if (!success) {
+            if (!success && rto->extClockGenDetected) {
+                // Source VSync too unstable to measure right now. Keep the clock where it is: a
+                // reset would have the output htotal recalculated from that same unstable VSync.
+                // An actual loss of sync is handled by the sync watcher.
+            } else if (!success) {
                 if (rto->syncLockFailIgnore-- == 0) {
                     FrameSync::reset(uopt->frameTimeLockMethod); // in case run() failed because we lost sync signal
                 }

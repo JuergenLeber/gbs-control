@@ -116,6 +116,11 @@ private:
     /// Reset with syncLastCorrection.
     static float maybeFreqExt_per_videoFps;
 
+    /// Consecutive runFrequency() measurements that agree with each other on an
+    /// input rate far from the current output rate.
+    static uint8_t excursionCount;
+    static float excursionFps;
+
     // Sample vsync start and stop times from debug pin.
     static bool vsyncOutputSample(uint32_t *start, uint32_t *stop)
     {
@@ -203,9 +208,23 @@ private:
         if (inHtotal == 0) {
             return false;
         } // safety
+
+        // A single glitched input period would end up as a wrong htotal, and
+        // with it a wrong output line and frame rate. Measure this one first,
+        // sampleVsyncPeriods() moves the test bus to the output side.
+        uint32_t stableInPeriod = getStablePulseTicks();
+        if (stableInPeriod == 0) {
+            if (rto->extClockGenDetected) {
+                // the clock generator does the rate matching, htotal can stay
+                bestHtotal = inHtotal;
+                return true;
+            }
+            return false;
+        }
         if (!sampleVsyncPeriods(&inPeriod, &outPeriod)) {
             return false;
         }
+        inPeriod = stableInPeriod;
 
         if (inPeriod == 0 || outPeriod == 0) {
             return false;
@@ -328,6 +347,56 @@ public:
             return 0;
         }
         return inStop - inStart;
+    }
+
+    // Like getPulseTicks(), but only returns a period that several samples
+    // agree on, or 0 if there is none. VSync separated from csync can move by
+    // several lines from frame to frame, which puts a single sample off by some
+    // percent. Costs 2 samples on a clean source, up to 9 on a noisy one.
+    static uint32_t getStablePulseTicks()
+    {
+        const uint32_t ticksPerSecond = ESP.getCpuFreqMHz() * 1000000;
+        constexpr uint8_t MAX_SAMPLES = 9;
+        uint32_t samples[MAX_SAMPLES];
+        uint8_t count = 0;
+
+        for (uint8_t i = 0; i < MAX_SAMPLES; i++) {
+            uint32_t ticks = getPulseTicks();
+            // drop missed and runt pulses (below 20Hz, above 150Hz)
+            if (ticks < ticksPerSecond / 150 || ticks > ticksPerSecond / 20) {
+                continue;
+            }
+            samples[count++] = ticks;
+            if (i == 1 && count == 2 && ticksAgree(samples[0], samples[1])) {
+                return samples[0] + ((int32_t)(samples[1] - samples[0]) / 2);
+            }
+        }
+
+        // the undisturbed period repeats exactly, the glitched ones scatter
+        uint8_t bestMatches = 0;
+        uint32_t bestTicks = 0;
+        for (uint8_t i = 0; i < count; i++) {
+            uint8_t matches = 0;
+            uint64_t sum = 0;
+            for (uint8_t j = 0; j < count; j++) {
+                if (ticksAgree(samples[i], samples[j])) {
+                    matches++;
+                    sum += samples[j];
+                }
+            }
+            if (matches > bestMatches) {
+                bestMatches = matches;
+                bestTicks = sum / matches;
+            }
+        }
+
+        return bestMatches >= 3 ? bestTicks : 0;
+    }
+
+    // within 0.1%, a third of a line at 15kHz
+    static bool ticksAgree(uint32_t a, uint32_t b)
+    {
+        return (a > b ? a - b : b - a) <= a / 1000;
     }
 
     static bool ready(void)
@@ -482,6 +551,7 @@ public:
 
     static void clearFrequency() {
         maybeFreqExt_per_videoFps = -1;
+        excursionCount = 0;
     }
 
     static void initFrequency(float outFramesPerS, uint32_t freqExtClockGen) {
@@ -608,6 +678,33 @@ public:
             return false;
         }
 
+        // This has floating-point conversion round-trip rounding errors, which
+        // is suboptimal, but it's not a big deal.
+        const float prevFpsOutput = (float)rto->freqExtClockGen / maybeFreqExt_per_videoFps;
+
+        // Two glitched measurements can happen to agree. Hold the clock until
+        // an input rate this far (> 0.5%) off the output has been seen several
+        // runs in a row, which a glitching source does not manage.
+        if (fabs(fpsInput - prevFpsOutput) > prevFpsOutput * 0.005f) {
+            if (excursionCount > 0 && fabs(fpsInput - excursionFps) <= excursionFps * 0.001f) {
+                if (excursionCount < 3) {
+                    excursionCount++;
+                }
+            } else {
+                excursionCount = 1;
+            }
+            excursionFps = fpsInput;
+
+            if (excursionCount < 3) {
+                SerialM.printf(
+                    "FPS excursion ignored: measured input FPS %f, output FPS %f\n",
+                    fpsInput, prevFpsOutput);
+                return true;
+            }
+        } else {
+            excursionCount = 0;
+        }
+
         // ESP CPU cycles
         int32_t target = (syncTargetPhase * periodInput) / 360;
 
@@ -635,10 +732,6 @@ public:
 
         const float rawFpsOutput = fpsInput * (1 + correction);
 
-        // This has floating-point conversion round-trip rounding errors, which
-        // is suboptimal, but it's not a big deal.
-        const float prevFpsOutput = (float)rto->freqExtClockGen / maybeFreqExt_per_videoFps;
-
         // In case fpsInput is measured incorrectly, rawFpsOutput may be
         // drastically different from the previous frame's output FPS. To limit
         // the impact of incorrect input FPS measurements, clamp the maximum FPS
@@ -651,7 +744,7 @@ public:
 
         if (fabs(rawFpsOutput - prevFpsOutput) >= 1.f) {
             SerialM.printf(
-                "FPS excursion detected! Measured input FPS %f, previous output FPS %f",
+                "FPS excursion detected! Measured input FPS %f, previous output FPS %f\n",
                 fpsInput, prevFpsOutput);
         }
 
@@ -679,6 +772,12 @@ int16_t FrameSyncManager<GBS, Attrs>::syncLastCorrection;
 
 template <class GBS, class Attrs>
 float FrameSyncManager<GBS, Attrs>::maybeFreqExt_per_videoFps;
+
+template <class GBS, class Attrs>
+uint8_t FrameSyncManager<GBS, Attrs>::excursionCount;
+
+template <class GBS, class Attrs>
+float FrameSyncManager<GBS, Attrs>::excursionFps;
 
 template <class GBS, class Attrs>
 uint8_t FrameSyncManager<GBS, Attrs>::delayLock;
