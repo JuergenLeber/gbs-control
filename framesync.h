@@ -737,7 +737,13 @@ public:
         // the impact of incorrect input FPS measurements, clamp the maximum FPS
         // deviation relative to the previous frame's *output* FPS. This
         // provides short-term FPS stability.
-        constexpr float MAX_FPS_CHANGE = 0.0006f;
+        //
+        // Kept well below MAX_CORRECTION: after the source was interrupted (a
+        // CPC reset is enough) the phase is anywhere, the correction saturates
+        // and a single run would step the clock by the full 0.06%, which some
+        // monitors answer with a loss of sync. In steps of 0.01% the full
+        // correction still arrives within a few runs.
+        constexpr float MAX_FPS_CHANGE = 0.0001f;
         float fpsOutput = rawFpsOutput;
         fpsOutput = std::min(fpsOutput, prevFpsOutput * (1 + MAX_FPS_CHANGE));
         fpsOutput = std::max(fpsOutput, prevFpsOutput * (1 - MAX_FPS_CHANGE));
@@ -759,6 +765,9 @@ public:
         fsDebugPrintf(
             "Setting clock frequency from %u to %u\n",
             rto->freqExtClockGen, freqExtClockGen);
+        if (fabs(fpsOutput - prevFpsOutput) > prevFpsOutput * 0.00005f) {
+            SerialM.printf("FTL clock step: %u -> %u\n", rto->freqExtClockGen, freqExtClockGen);
+        }
 
         setExternalClockGenFrequencySmooth(freqExtClockGen);
         return true;
