@@ -4968,12 +4968,17 @@ void updateSpDynamic(boolean withCurrentVideoModeCheck)
 
                 // get hpw to ht ratio. stability depends on hpll lock
                 double ratioHs, ratioHsAverage = 0.0;
+                double ratioHsMin = 1.0, ratioHsMax = 0.0;
                 uint8_t testOk = 0;
                 for (int i = 0; i < 30; i++) {
                     ratioHs = (double)GBS::STATUS_SYNC_PROC_HLOW_LEN::read() / (double)(GBS::STATUS_SYNC_PROC_HTOTAL::read() + 1);
                     if (ratioHs > 0.041 && ratioHs < 0.152) { // 0.152 : (354 / 2345) is 9.5uS on NTSC (crtemudriver)
                         testOk++;
                         ratioHsAverage += ratioHs;
+                        if (ratioHs < ratioHsMin)
+                            ratioHsMin = ratioHs;
+                        if (ratioHs > ratioHsMax)
+                            ratioHsMax = ratioHs;
                         if (testOk == 12) {
                             ratioHs = ratioHsAverage / testOk;
                             break;
@@ -4993,8 +4998,22 @@ void updateSpDynamic(boolean withCurrentVideoModeCheck)
                 ignoreLength = ignoreLength + (pllDiv * (ratioHs * 0.38)); // for factor: crtemudriver tests
                 //SerialM.print(" (debug) ign.length: 0x"); SerialM.println(ignoreLength, HEX);
 
+                // Only take a measurement the samples agree on. This runs while a csync source is
+                // still settling, e.g. right after it was switched on, where the pulse width reads
+                // glitch and the line period jumps. The ignore length below is only ever raised,
+                // so one such reading stays until the next preset load, and a CPC then has its
+                // vertical counted wrong (299 instead of 312 lines, wandering) and the picture
+                // jumping several times a second.
+                uint16_t hPeriodAfter = GBS::HPERIOD_IF::read();
+                boolean measurementSteady = (testOk != 12 || ratioHsMax <= ratioHsMin * 1.15) &&
+                                            (hPeriod + 4 >= hPeriodAfter && hPeriodAfter + 4 >= hPeriod);
+                if (!measurementSteady) {
+                    SerialM.println(F(" (debug) ign. length: unsteady sync, kept"));
+                }
+
                 // > check relies on sync instability (potentially from too large ign. length) getting cought earlier
-                if (ignoreLength > GBS::SP_H_PULSE_IGNOR::read() || GBS::SP_H_PULSE_IGNOR::read() >= 0x90) {
+                if (measurementSteady &&
+                    (ignoreLength > GBS::SP_H_PULSE_IGNOR::read() || GBS::SP_H_PULSE_IGNOR::read() >= 0x90)) {
                     if (ignoreLength > 0x90) { // if higher, HPERIOD_IF probably was 511 / limit
                         ignoreLength = 0x90;
                     }
