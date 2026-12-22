@@ -5094,6 +5094,9 @@ void updateCoastPosition(boolean autoCoast)
         accInHlength = 1716;
     }
 
+    // Charge pump and gain from before the low res branch below lowered them, 0xff when it hasn't.
+    static uint8_t lowResSavedIcp = 0xff, lowResSavedFs = 0;
+
     if (accInHlength <= 240) {
         // check for low res, low Hz > can overflow HPERIOD_IF
         if (GBS::STATUS_SYNC_PROC_VTOTAL::read() <= 322) {
@@ -5104,6 +5107,8 @@ void updateCoastPosition(boolean autoCoast)
                 // usually need to lower charge pump. todo: write better check
                 if (rto->syncTypeCsync && rto->videoStandardInput > 0 && rto->videoStandardInput <= 4) {
                     if (GBS::PLLAD_ICP::read() >= 5 && GBS::PLLAD_FS::read() == 1) {
+                        lowResSavedIcp = GBS::PLLAD_ICP::read();
+                        lowResSavedFs = GBS::PLLAD_FS::read();
                         GBS::PLLAD_ICP::write(5);
                         GBS::PLLAD_FS::write(0);
                         latchPLLAD();
@@ -5112,6 +5117,19 @@ void updateCoastPosition(boolean autoCoast)
                 }
             }
         }
+    } else if (lowResSavedIcp != 0xff) {
+        // The line period is back to normal. A source can look low res for a moment, a CPC does
+        // for the 2s of its reset, and the lowered charge pump and gain then stayed until the next
+        // preset load, with the picture jittering slightly all the while. Undo them, unless
+        // something else has set the PLL since.
+        if (GBS::PLLAD_ICP::read() == 5 && GBS::PLLAD_FS::read() == 0) {
+            GBS::PLLAD_ICP::write(lowResSavedIcp);
+            GBS::PLLAD_FS::write(lowResSavedFs);
+            latchPLLAD();
+            rto->phaseIsSet = 0;
+            SerialM.println(F(" (debug) updateCoastPosition: line period normal again, PLL restored"));
+        }
+        lowResSavedIcp = 0xff;
     }
 
     // accInHlength around 1732 here / NTSC
