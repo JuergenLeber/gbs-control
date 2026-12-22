@@ -6309,6 +6309,8 @@ void runSyncWatcher()
     // one that has classified before has to hold mode 0 far longer before it is worth disturbing.
     {
         static uint16_t noModeWithCsyncCounter = 0;
+        static uint16_t steadyVerticalCounter = 0;
+        static uint16_t lastRetryVtotal = 0;
 
         if (detectedVideoMode > 0) {
             sourceWasClassified = true;
@@ -6316,6 +6318,19 @@ void runSyncWatcher()
 
         if (!genuineSyncLoss && rto->syncTypeCsync && detectedVideoMode == 0 &&
             rto->videoStandardInput > 0 && rto->videoStandardInput < 14) {
+            // A source misjudged as CSync has its vertical gated off, so the SP line count reads
+            // 0 (see the RGB/HV retry further down, which keys on exactly that). A CSync source
+            // whose vertical arrives fine reads a steady line count instead, and the MD unit can
+            // still leave it at mode 0 for half a minute and more - an Amstrad CPC does that all
+            // the time. Probing such a source finds nothing and blanks the picture for 200ms each
+            // time, so only probe when the line count did not hold still for most of the wait.
+            uint16_t vtotal = GBS::STATUS_SYNC_PROC_VTOTAL::read();
+            if (vtotal >= 200 && vtotal <= 1300 &&
+                vtotal + 2 >= lastRetryVtotal && vtotal <= lastRetryVtotal + 2) {
+                steadyVerticalCounter++;
+            }
+            lastRetryVtotal = vtotal;
+
             // syncwatcher runs every 20ms, so a source the MD unit never named is retried every
             // ~3s for as long as it stays in this state. Deliberately not one shot: the early
             // attempts land while the board is still settling, where the probe can only ever
@@ -6335,8 +6350,13 @@ void runSyncWatcher()
             // at noSyncCounter 0x07fe, which cannot happen while HSACT stays high.
             uint16_t retryAfter = sourceWasClassified ? 1500 : 150;
             if (++noModeWithCsyncCounter >= retryAfter) {
+                boolean verticalWasSteady = (uint32_t)steadyVerticalCounter * 10 >= (uint32_t)retryAfter * 9;
                 noModeWithCsyncCounter = 0;
-                if (probeDiscreteVSync(NULL)) {
+                steadyVerticalCounter = 0;
+                if (verticalWasSteady) {
+                    SerialM.println(F(" (debug) mode 0 with a steady line count, VSync probe skipped"));
+                }
+                if (!verticalWasSteady && probeDiscreteVSync(NULL)) {
                     SerialM.println(F("CSync assumed, but source has discrete VSync > RGB/HV"));
                     rto->syncTypeCsync = false;
                     // the source is about to be driven from its own HV pins, so whatever the CRTC
@@ -6352,6 +6372,7 @@ void runSyncWatcher()
             }
         } else {
             noModeWithCsyncCounter = 0;
+            steadyVerticalCounter = 0;
         }
     }
 
@@ -6804,13 +6825,15 @@ void runSyncWatcher()
         // vertical sync of an Amstrad CPC wrong: from 10 down the SP sees extra vertical pulses,
         // the line count jumps between 292 and 312 and so does the picture, until a preset load
         // puts the level back to 13. So once the source has settled, watch the line count, and
-        // while it keeps changing step the level back up towards the default, one step a second.
+        // when it keeps changing put the level straight back to that default. Stepping up one
+        // level at a time took up to half a minute: 11 can hold still for a while before the
+        // line count jumps again.
         {
             static unsigned long vtWindowStart = 0;
             static uint16_t vtLast = 0;
             static uint8_t vtSamples = 0, vtChanges = 0, sogRaises = 0;
 
-            if (rto->continousStableCounter < 100) {
+            if (rto->continousStableCounter < 50) {
                 vtWindowStart = millis();
                 vtSamples = vtChanges = sogRaises = 0;
             } else if (rto->syncTypeCsync && !rto->inputIsYpBpR && videoStandardInputIsPalNtscSd()) {
@@ -6822,9 +6845,9 @@ void runSyncWatcher()
                 if (vtSamples < 255) {
                     vtSamples++;
                 }
-                if ((millis() - vtWindowStart) >= 1000) {
-                    if (vtSamples >= 20 && vtChanges >= 3 && rto->currentLevelSOG < 13 && sogRaises < 8) {
-                        rto->currentLevelSOG++;
+                if ((millis() - vtWindowStart) >= 500) {
+                    if (vtSamples >= 10 && vtChanges >= 2 && rto->currentLevelSOG < 13 && sogRaises < 3) {
+                        rto->currentLevelSOG = 13;
                         sogRaises++;
                         SerialM.print(F(" (debug) vertical unsteady, SOG level up to "));
                         SerialM.println(rto->currentLevelSOG);
