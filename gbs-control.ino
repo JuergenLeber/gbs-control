@@ -6798,6 +6798,45 @@ void runSyncWatcher()
             LEDON;
         }
 
+        // The SOG level only ever comes down while a csync source runs: the preemptive SOG
+        // adjust and fastSogAdjust() lower it whenever the sync is disturbed, and resetting the
+        // source (a CPC reset is enough) disturbs it every time. Too low a level slices the
+        // vertical sync of an Amstrad CPC wrong: from 10 down the SP sees extra vertical pulses,
+        // the line count jumps between 292 and 312 and so does the picture, until a preset load
+        // puts the level back to 13. So once the source has settled, watch the line count, and
+        // while it keeps changing step the level back up towards the default, one step a second.
+        {
+            static unsigned long vtWindowStart = 0;
+            static uint16_t vtLast = 0;
+            static uint8_t vtSamples = 0, vtChanges = 0, sogRaises = 0;
+
+            if (rto->continousStableCounter < 100) {
+                vtWindowStart = millis();
+                vtSamples = vtChanges = sogRaises = 0;
+            } else if (rto->syncTypeCsync && !rto->inputIsYpBpR && videoStandardInputIsPalNtscSd()) {
+                uint16_t vt = GBS::STATUS_SYNC_PROC_VTOTAL::read();
+                if (vtSamples > 0 && vt != vtLast) {
+                    vtChanges++;
+                }
+                vtLast = vt;
+                if (vtSamples < 255) {
+                    vtSamples++;
+                }
+                if ((millis() - vtWindowStart) >= 1000) {
+                    if (vtSamples >= 20 && vtChanges >= 3 && rto->currentLevelSOG < 13 && sogRaises < 8) {
+                        rto->currentLevelSOG++;
+                        sogRaises++;
+                        SerialM.print(F(" (debug) vertical unsteady, SOG level up to "));
+                        SerialM.println(rto->currentLevelSOG);
+                        setAndUpdateSogLevel(rto->currentLevelSOG);
+                        optimizePhaseSP();
+                    }
+                    vtWindowStart = millis();
+                    vtSamples = vtChanges = 0;
+                }
+            }
+        }
+
         if (!rto->phaseIsSet) {
             if (rto->continousStableCounter >= 10 && rto->continousStableCounter < 61) {
                 // added < 61 to make a window, else sources with little pll lock hammer this
