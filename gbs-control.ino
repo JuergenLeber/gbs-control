@@ -6828,14 +6828,18 @@ void runSyncWatcher()
         // when it keeps changing put the level straight back to that default. Stepping up one
         // level at a time took up to half a minute: 11 can hold still for a while before the
         // line count jumps again.
+        // The SP_H_PULSE_IGNOR length has the same problem the other way round: updateSpDynamic()
+        // only ever raises it, and a CPC reset can show it a pulse width that is wrong but holds
+        // still long enough to pass as a steady measurement. Seen with 0x78, where the line count
+        // jumps between 299 and 312. Put that back to its prepareSyncProcessor() default as well.
         {
             static unsigned long vtWindowStart = 0;
             static uint16_t vtLast = 0;
-            static uint8_t vtSamples = 0, vtChanges = 0, sogRaises = 0;
+            static uint8_t vtSamples = 0, vtChanges = 0, vtRepairs = 0;
 
             if (rto->continousStableCounter < 50) {
                 vtWindowStart = millis();
-                vtSamples = vtChanges = sogRaises = 0;
+                vtSamples = vtChanges = vtRepairs = 0;
             } else if (rto->syncTypeCsync && !rto->inputIsYpBpR && videoStandardInputIsPalNtscSd()) {
                 uint16_t vt = GBS::STATUS_SYNC_PROC_VTOTAL::read();
                 if (vtSamples > 0 && vt != vtLast) {
@@ -6846,13 +6850,24 @@ void runSyncWatcher()
                     vtSamples++;
                 }
                 if ((millis() - vtWindowStart) >= 500) {
-                    if (vtSamples >= 10 && vtChanges >= 2 && rto->currentLevelSOG < 13 && sogRaises < 3) {
-                        rto->currentLevelSOG = 13;
-                        sogRaises++;
-                        SerialM.print(F(" (debug) vertical unsteady, SOG level up to "));
-                        SerialM.println(rto->currentLevelSOG);
-                        setAndUpdateSogLevel(rto->currentLevelSOG);
-                        optimizePhaseSP();
+                    if (vtSamples >= 10 && vtChanges >= 2 && vtRepairs < 3) {
+                        boolean ignoreTooLong = GBS::SP_H_PULSE_IGNOR::read() > 0x6b;
+                        boolean sogTooLow = rto->currentLevelSOG < 13;
+                        if (ignoreTooLong) {
+                            GBS::SP_H_PULSE_IGNOR::write(0x6b);
+                            rto->coastPositionIsSet = 0; // as in updateSpDynamic()
+                            SerialM.println(F(" (debug) vertical unsteady, ign. length back to 0x6B"));
+                        }
+                        if (sogTooLow) {
+                            rto->currentLevelSOG = 13;
+                            SerialM.print(F(" (debug) vertical unsteady, SOG level up to "));
+                            SerialM.println(rto->currentLevelSOG);
+                            setAndUpdateSogLevel(rto->currentLevelSOG);
+                            optimizePhaseSP();
+                        }
+                        if (ignoreTooLong || sogTooLow) {
+                            vtRepairs++;
+                        }
                     }
                     vtWindowStart = millis();
                     vtSamples = vtChanges = 0;
